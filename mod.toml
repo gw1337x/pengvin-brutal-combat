@@ -1,0 +1,7 @@
+name = "Brutal Combat"
+version = "1.0.0"
+author = "gw1337x"
+description = "Standalone melee combat overhaul: dynamic damage scaling, hit-stop, progressive facial injuries, ground-stabs, continuing ground-and-pound, prolonged blade fights, fair fistfights, and sparring mode."
+abi = "1.6"
+library = "libbrutal_combat.so"
+enabled = false

@@ -1,0 +1,1291 @@
+//! Verified 1.0.2.1 title native wrappers, melee enums, weapon classification, PedPool enumeration,
+//! and optional smooth hit-stop timer (`FineTime`) for Brutal Combat.
+
+use std::ptr;
+
+use pengvin_mod::Host;
+use pengvin_mod::hooks::Natives;
+
+/// Build 1.0.2.1 PE timestamp (`TimeDateStamp`). Direct memory offsets (`PedPool`, `FineTime`)
+/// are strictly gated on this build stamp and signature verification; all native calls work
+/// independently.
+pub const K_BUILD_STAMP: u32 = 1_794_606_036;
+
+/// Title damage type `MELEE` (verified in `Damage_ScaleByAttackerModifiers`, `types/structs.h:30869`).
+pub const DAMAGE_TYPE_MELEE: u32 = 2;
+
+/// Health states returned by `PED::_GET_PED_HEALTH_STATE` (`0x7B4746AD264EF619`).
+#[allow(dead_code)]
+pub mod health_state {
+    pub const HEALTHY: u32 = 0;
+    pub const INJURED: u32 = 1;
+    pub const CRITICALLY_INJURED: u32 = 2;
+    pub const DOWNED: u32 = 3;
+    pub const KNOCKED_OUT: u32 = 4;
+    pub const DEAD: u32 = 5;
+}
+
+/// Verified `Enum_3591c854` melee action disable flag indices for
+/// `_SET_PED_MELEE_ACTION_DISABLE_FLAG` / `_CLEAR_PED_MELEE_ACTION_DISABLE_FLAG`.
+#[allow(dead_code)]
+pub mod adf {
+    pub const MELEE_ATTACK: u32 = 0;
+    pub const MELEE_ATTACK_PUNCH: u32 = 1;
+    pub const MELEE_ATTACK_KICK: u32 = 2;
+    pub const KNOCKOUT: u32 = 3;
+    pub const KNOCKOUT_MELEE: u32 = 4;
+    pub const KNOCKOUT_GRAPPLE: u32 = 5;
+    pub const KNOCKOUT_ENVIRONMENTAL: u32 = 6;
+    pub const TAUNT: u32 = 12;
+    pub const COUNTER: u32 = 13;
+    pub const DODGE: u32 = 15;
+    pub const BLOCKED: u32 = 16;
+    pub const PARRY: u32 = 18;
+    pub const DISARM: u32 = 20;
+    pub const TAKEDOWN: u32 = 22;
+    pub const EXECUTION_KILL: u32 = 23;
+    pub const STEALTH_KILL: u32 = 25;
+    pub const KNOCKDOWN: u32 = 26;
+    pub const GRAPPLE: u32 = 27;
+    pub const GRAPPLE_ENTRY: u32 = 28;
+    pub const GRAPPLE_ATTACK: u32 = 29;
+    pub const GRAPPLE_BREAKOUT: u32 = 30;
+    pub const GRAPPLE_CHOKE: u32 = 32;
+    pub const GRAPPLE_ESCAPE: u32 = 33;
+    pub const GRAPPLE_RELEASE: u32 = 34;
+    pub const GRAPPLE_REVERSAL: u32 = 35;
+    pub const GRAPPLE_STRUGGLE: u32 = 36;
+}
+
+/// Verified `Enum_11286914` combat attribute indices (`0..163`) for `SET_PED_COMBAT_ATTRIBUTES`.
+#[allow(dead_code)]
+pub mod combat_attr {
+    pub const ALWAYS_EQUIP_BEST_WEAPON: u32 = 6;
+    pub const ALWAYS_FIGHT: u32 = 7;
+    pub const BLOCK_CHANGE_WHILE_INJURED: u32 = 11;
+    pub const CAN_CHARGE: u32 = 16;
+    pub const CAN_FIGHT_ARMED_WHEN_UNARMED: u32 = 23;
+    pub const DISABLE_FLEE_FROM_COMBAT: u32 = 43;
+    pub const PREFER_MELEE: u32 = 85;
+    pub const ALLOW_TACKLE_RUNNING: u32 = 119;
+    pub const ALLOW_PICKUP_BETTER_WEAPONS: u32 = 134;
+    pub const DISABLE_FLEE_FROM_MELEE_ARMED: u32 = 141;
+    pub const INTIMIDATED_WHEN_DISARMED: u32 = 161;
+}
+
+/// Verified combat float indices (`0..85`) for `GET_COMBAT_FLOAT` / `SET_COMBAT_FLOAT`.
+pub mod combat_float {
+    pub const WEAPON_PICKUP_CHANCE: u32 = 67;
+    pub const ESCALATE_MELEE_WHEN_ATTACKED: u32 = 71;
+    pub const ESCALATE_MELEE_WHEN_LOSING: u32 = 76;
+    pub const ESCALATE_WHEN_ALLY_DOWNED: u32 = 77;
+    pub const ESCALATE_NON_BLADE_VS_UNARMED: u32 = 80;
+}
+
+/// Verified `combatbehaviour.xml` profile hashes for `PED::_SET_PED_COMBAT_INFO`.
+pub mod combat_profile {
+    pub const STRONG_MELEE: u32 = 0xF96B_4269; // STRONG_MELEE_STANDARD_PED_AGGRESSIVE
+    pub const BOUNCER_STRONG: u32 = super::joaat(b"BOUNCER_STRONG");
+    pub const GYM_BRO: u32 = 0xC9B5_0D36; // GYM_BRO
+    pub const BOSS_SHACKFIGHT: u32 = 0x3D79_CBF1; // BOSS_SHACKFIGHT
+}
+
+/// Verified query bitmasks for `PED::IS_PED_PERFORMING_MELEE_ACTION(ped, mask, 0)`.
+#[allow(dead_code)]
+pub mod melee_action_mask {
+    pub const ATTACK: u32 = 0x0001;
+    pub const TAUNT: u32 = 0x0004;
+    pub const STEALTH_KILL: u32 = 0x0008;
+    pub const TAKEDOWN: u32 = 0x0010;
+    pub const HIT_REACTION: u32 = 0x0200;
+    pub const EXECUTION: u32 = 0x0400;
+    pub const GRAPPLE_ACTION: u32 = 0x1000;
+    pub const GRAPPLE_STRUGGLE: u32 = 0x2000;
+    pub const ANY: u32 = 0x8000;
+}
+
+/// Verified 1.0.2.1 ground stomp / stab / chop melee action hashes.
+pub const STOMP_ACTIONS: [u32; 3] = [0x8E10_6171, 0xDE10_F0E9, 0x313D_3654];
+pub const KNIFE_GROUND_STABS: [u32; 3] = [0x0118_1B90, 0x52B7_3ECD, 0x7326_7FAB];
+pub const HEAVY_BLADE_GROUND_CHOPS: [u32; 3] = [0x0C34_2F4E, 0xFA58_8B97, 0x2DE2_72AA];
+
+/// Verified 1.0.2.1 `vfxbloodinfo` / damage pack hashes.
+pub const DAMAGE_PACK_HEAD_NECK: u32 = 0xCE0C_A3B7;
+pub const DAMAGE_PACK_BODY_ZONES: [u32; 6] = [
+    0xDF22_65B3, // UpperTorso
+    0xFCAB_007B, // LowerTorso
+    0xB07D_2348, // LeftArm
+    0xCF08_606E, // RightArm
+    0x670B_F1B6, // LeftLeg
+    0xF54F_8E33, // RightLeg
+];
+
+/// Common bone tag IDs (`SKEL_Head`, `SKEL_Spine3`).
+pub const BONE_HEAD: u32 = 0x796E;
+pub const BONE_SPINE3: u32 = 0x60F2;
+pub const INVALID_DAMAGE_BONE: u32 = 0x6686_685C;
+
+/// Verified melee weapon hashes from 1.0.2.1 `weapons.tsv` and melee catalog.
+pub mod weapon_hash {
+    pub const UNARMED: u32 = 0xA271_9263;
+    pub const KNUCKLES: u32 = 0xA219_CC0B;
+    pub const KNIFE: u32 = 0xDB21_AC8C;
+    pub const KNIFE_FOLDING: u32 = 0xDCB2_C88F;
+    pub const KNIFE_SPRING: u32 = 0x69F8_257C;
+    pub const MACHETE: u32 = 0x2895_0C71;
+    pub const MACHETE_ALT: u32 = 0xED6E_6008;
+    pub const CLEAVER: u32 = 0xD5B2_8DE0;
+    pub const BAT: u32 = 0x9F87_0712;
+    pub const BATON: u32 = 0x42E6_4E68;
+    pub const CROWBAR: u32 = 0x0365_E128;
+    pub const HAMMER: u32 = 0xEE65_5336;
+    pub const POOLCUE: u32 = 0x252A_A32C;
+    pub const GOLFCLUB: u32 = 0x0B73_18B4;
+    pub const SLEDGEHAMMER: u32 = 0xE5A9_3A13;
+}
+
+/// Case-insensitive Jenkins one-at-a-time hash matching title `atStringHash`.
+pub const fn joaat(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut b = bytes[i];
+        if b >= b'A' && b <= b'Z' {
+            b += 32;
+        }
+        hash = hash.wrapping_add(b as u32);
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+        i += 1;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+/// Melee weapon class used for damage scaling, ground-stab selection, and injury rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeleeClass {
+    None,
+    Unarmed,
+    Knuckles,
+    LightBlade,
+    HeavyBlade,
+    LightBlunt,
+    HeavyBlunt,
+}
+
+impl MeleeClass {
+    pub fn classify(hash: u32, is_engine_melee: bool) -> Self {
+        match hash {
+            0 | weapon_hash::UNARMED => Self::Unarmed,
+            weapon_hash::KNUCKLES => Self::Knuckles,
+            weapon_hash::KNIFE | weapon_hash::KNIFE_FOLDING | weapon_hash::KNIFE_SPRING => {
+                Self::LightBlade
+            }
+            weapon_hash::MACHETE | weapon_hash::MACHETE_ALT | weapon_hash::CLEAVER => {
+                Self::HeavyBlade
+            }
+            weapon_hash::SLEDGEHAMMER => Self::HeavyBlunt,
+            weapon_hash::BAT
+            | weapon_hash::BATON
+            | weapon_hash::CROWBAR
+            | weapon_hash::HAMMER
+            | weapon_hash::POOLCUE
+            | weapon_hash::GOLFCLUB => Self::LightBlunt,
+            _ if is_engine_melee => Self::LightBlunt,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn is_unarmed_or_knuckles(self) -> bool {
+        matches!(self, Self::Unarmed | Self::Knuckles)
+    }
+
+    pub const fn is_blade(self) -> bool {
+        matches!(self, Self::LightBlade | Self::HeavyBlade)
+    }
+
+    pub const fn is_blunt(self) -> bool {
+        matches!(self, Self::LightBlunt | Self::HeavyBlunt)
+    }
+}
+
+/// 16-byte script entity handle (occupies two consecutive 64-bit native VM slots).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EntityHandle {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl EntityHandle {
+    pub const ZERO: Self = Self { lo: 0, hi: 0 };
+
+    pub const fn is_valid(self) -> bool {
+        self.lo != 0 || self.hi != 0
+    }
+}
+
+/// 3D world/local vector (occupies two consecutive 64-bit native VM slots).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn to_slots(self) -> [u64; 2] {
+        let lo = u64::from(self.x.to_bits()) | (u64::from(self.y.to_bits()) << 32);
+        let hi = u64::from(self.z.to_bits());
+        [lo, hi]
+    }
+
+    pub fn from_slots(lo: u64, hi: u64) -> Self {
+        Self {
+            x: f32::from_bits((lo & 0xFFFF_FFFF) as u32),
+            y: f32::from_bits((lo >> 32) as u32),
+            z: f32::from_bits((hi & 0xFFFF_FFFF) as u32),
+        }
+    }
+
+    pub fn dist_sq(self, other: Self) -> f32 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        let dz = self.z - other.z;
+        dx * dx + dy * dy + dz * dz
+    }
+
+    pub fn dist(self, other: Self) -> f32 {
+        self.dist_sq(other).sqrt()
+    }
+}
+
+/// 0x50-byte parameter block consumed by `TASK::TASK_PUT_PED_DIRECTLY_INTO_MELEE`
+/// (`0x789001C6E3932EB5`, verified in `c_44c12c0.c:26381` & `c_379c990.c:34330`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct PutPedDirectlyIntoMeleeParams {
+    pub actor: EntityHandle,   // +0x00
+    pub target: EntityHandle,  // +0x10
+    pub way: u8,               // +0x20
+    pub immediate: u8,         // +0x21
+    pub pad22: u16,            // +0x22
+    pub action_hash: u32,      // +0x24
+    pub reserved: [u32; 10],   // +0x28..0x50
+}
+
+const _: () = assert!(size_of::<PutPedDirectlyIntoMeleeParams>() == 0x50);
+
+// ---------------------------------------------------------------------------
+// Verified 1.0.2.1 native hashes
+// ---------------------------------------------------------------------------
+
+mod hash {
+    // Player / Screen / Session state
+    pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+    pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
+    pub const GET_IS_LOADING_SCREEN_ACTIVE: u64 = 0x6F9A_64F3_8E2B_40A7;
+    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
+
+    // Entity
+    pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+    pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+    pub const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+    pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+    pub const IS_ENTITY_ON_FIRE: u64 = 0x31DA_83C1_E428_3C8E;
+    pub const IS_ENTITY_A_MISSION_ENTITY: u64 = 0xB24B_442E_EC7E_6F09;
+    pub const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x5F70_9C16_F2C4_A451;
+    pub const HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_WITH_DAMAGE_TYPE: u64 = 0x887F_389D_DD2C_D743;
+
+    // Ped state & weapons
+    pub const IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
+    pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
+    pub const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
+    pub const IS_PED_IN_MELEE_COMBAT: u64 = 0xE152_AEA6_B1DF_64D3;
+    pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+    pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
+    pub const GET_PED_HEALTH_STATE: u64 = 0x7B47_46AD_264E_F619;
+    pub const WAS_PED_KNOCKED_OUT: u64 = 0x1531_12DE_9E89_808C;
+    pub const GET_PED_LAST_DAMAGE_BONE: u64 = 0x4261_5B63_28A6_9F09;
+    pub const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
+    pub const IS_WEAPON_MELEE_WEAPON: u64 = 0x2BDF_BF25_6A6C_7C23;
+
+    // Melee targeting, grapple & action disable flags
+    pub const GET_MELEE_TARGET_FOR_PED: u64 = 0xED68_02C6_E75C_1611;
+    pub const GET_PED_IS_GRAPPLING: u64 = 0xEE44_9C98_F166_1C40;
+    pub const GET_PED_IS_BEING_GRAPPLED: u64 = 0x4A74_FBEA_C420_30DA;
+    pub const GET_PED_GRAPPLE_STATE: u64 = 0x68E5_597F_DCEE_0EA2;
+    pub const GET_PED_GRAPPLE_ACTION: u64 = 0xF029_0C1C_8AC4_EA52;
+    pub const GET_PED_GRAPPLER: u64 = 0x9DD6_2CE8_2F48_514A;
+    pub const IS_PED_PERFORMING_MELEE_ACTION: u64 = 0x0667_F028_2335_E6E2;
+    pub const SET_PED_MELEE_ACTION_DISABLE_FLAG: u64 = 0x9342_9835_3F80_68EE;
+    pub const CLEAR_PED_MELEE_ACTION_DISABLE_FLAG: u64 = 0x5117_488E_EC42_0EA9;
+    pub const TASK_PUT_PED_DIRECTLY_INTO_MELEE: u64 = 0x7890_01C6_E393_2EB5;
+
+    // Damage modifiers & stamina
+    pub const GET_DAMAGE_MODIFIER_FOR_DAMAGE_TYPE: u64 = 0xF5F8_1D30_CBD8_EC18;
+    pub const SET_DAMAGE_MODIFIER_FOR_DAMAGE_TYPE: u64 = 0x3820_10F8_E2E7_29CB;
+    pub const SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER: u64 = 0x22BE_8DAB_99B9_F212;
+    pub const RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER: u64 = 0x2E29_C3C0_B91A_9583;
+    pub const GET_STAMINA_DEPLETION_MULTIPLIER: u64 = 0xA65F_76A4_7DA0_922A;
+    pub const SET_STAMINA_DEPLETION_MULTIPLIER: u64 = 0x7A27_6DB4_10A5_C2DD;
+
+    // Time scale & unscaled timer
+    pub const GET_SCRIPT_TIME_SCALE: u64 = 0xAC6F_A543_38A2_1472;
+    pub const SET_TIME_SCALE: u64 = 0xAF7A_B7A9_697D_509F;
+    pub const GET_GAME_TIMER_NON_SCALED_CLIPPED: u64 = 0xDEFC_528D_B7C4_73AB;
+
+    // Injuries, blood, sweat, props, rumble
+    pub const APPLY_PED_DAMAGE_PACK: u64 = 0x7734_F6C0_B920_6E78;
+    pub const SET_BLEEDING_WOUND_EFFECT_ON_PED: u64 = 0x18E4_6995_002A_B260;
+    pub const UPDATE_BLEEDING_WOUND_EFFECT_ON_PED: u64 = 0x726E_E0B6_994E_3488;
+    pub const ADD_BLOOD_POOL_AT_COORDS_WITH_PARAMS: u64 = 0x8A54_2395_08F7_D679;
+    pub const SET_PED_SWEAT: u64 = 0xA69C_82E0_D84F_BFA0;
+    pub const KNOCK_OFF_PED_PROP: u64 = 0xC99E_A0B7_9028_7E95;
+    pub const PAD_SET_CONTROL_SHAKE: u64 = 0xECA7_2F2A_B74C_7793;
+
+    // Knockdowns, wake-up count, injured locomotion, fighting styles, combat AI
+    pub const BLOCK_PED_GETUP_FOR_TIME: u64 = 0xC308_5EDD_7CED_87A3;
+    pub const IS_RAGDOLL_TIMER_ACTIVE_FOR_PED: u64 = 0x65E4_3BCA_5614_451F;
+    pub const SET_PED_KNOCKOUT_THRESHOLD: u64 = 0xEBAC_1F71_D1A4_A2E0; // KnockedOutWakeUpCount
+    pub const FAKE_SET_PED_LOCO_INJURED: u64 = 0xA716_7B7E_74C3_4F7E;
+    pub const GET_PED_BRAWLING_STYLE: u64 = 0xBBA0_13AE_1394_A641;
+    pub const SET_PED_BRAWLING_STYLE: u64 = 0xD773_2A92_7457_C33B;
+    pub const RESET_PED_BRAWLING_STYLE: u64 = 0x1634_B203_6272_01D2;
+    pub const GET_PED_COMBAT_ATTRIBUTE: u64 = 0x91D6_1B1C_33D4_DFA6;
+    pub const SET_PED_COMBAT_ATTRIBUTES: u64 = 0xF86A_1FE6_6088_6B8C;
+    pub const GET_COMBAT_FLOAT: u64 = 0xFAF7_F6F5_AD20_075E;
+    pub const SET_COMBAT_FLOAT: u64 = 0xBE12_67E3_00BE_4B4E;
+    pub const SET_PED_COMBAT_INFO: u64 = 0x6590_6998_C42C_E8FF;
+}
+
+/// Thin, type-safe wrapper over `pengvin_mod::hooks::Natives`.
+///
+/// Every method must only be called on the title's script tick thread (`tick()`).
+#[derive(Clone, Copy)]
+pub struct TitleNatives {
+    n: Natives,
+}
+
+impl TitleNatives {
+    pub const fn new(n: Natives) -> Self {
+        Self { n }
+    }
+
+    pub fn exists(&self, h: u64) -> bool {
+        self.n.exists(h)
+    }
+
+    fn call_bool(&self, h: u64, args: &[u64]) -> bool {
+        unsafe { self.n.call::<1>(h, args) }.is_some_and(|r| (r[0] & 0xFFFF_FFFF) != 0)
+    }
+
+    fn call_u32(&self, h: u64, args: &[u64]) -> Option<u32> {
+        unsafe { self.n.call::<1>(h, args) }.map(|r| (r[0] & 0xFFFF_FFFF) as u32)
+    }
+
+    fn call_i32(&self, h: u64, args: &[u64]) -> Option<i32> {
+        self.call_u32(h, args).map(|v| v as i32)
+    }
+
+    fn call_f32(&self, h: u64, args: &[u64]) -> Option<f32> {
+        self.call_u32(h, args).map(f32::from_bits)
+    }
+
+    fn call_handle(&self, h: u64, args: &[u64]) -> EntityHandle {
+        unsafe { self.n.call::<2>(h, args) }
+            .map(|r| EntityHandle { lo: r[0], hi: r[1] })
+            .unwrap_or(EntityHandle::ZERO)
+    }
+
+    fn call_void(&self, h: u64, args: &[u64]) -> bool {
+        unsafe { self.n.call_void(h, args) }
+    }
+
+    // --- Session & Player ---
+
+    pub fn player_ped_id(&self) -> EntityHandle {
+        self.call_handle(hash::PLAYER_PED_ID, &[])
+    }
+
+    pub fn is_screen_faded_out(&self) -> bool {
+        self.call_bool(hash::IS_SCREEN_FADED_OUT, &[])
+    }
+
+    pub fn is_loading_screen_active(&self) -> bool {
+        self.call_bool(hash::GET_IS_LOADING_SCREEN_ACTIVE, &[])
+    }
+
+    pub fn is_cutscene_playing(&self) -> bool {
+        self.call_bool(hash::IS_CUTSCENE_PLAYING, &[])
+    }
+
+    // --- Entity ---
+
+    pub fn does_entity_exist(&self, e: EntityHandle) -> bool {
+        e.is_valid() && self.call_bool(hash::DOES_ENTITY_EXIST, &[e.lo, e.hi])
+    }
+
+    pub fn get_entity_coords(&self, e: EntityHandle, alive: bool) -> Option<Vec3> {
+        if !e.is_valid() {
+            return None;
+        }
+        unsafe {
+            self.n
+                .call::<2>(hash::GET_ENTITY_COORDS, &[e.lo, e.hi, u64::from(alive)])
+        }
+        .map(|r| Vec3::from_slots(r[0], r[1]))
+    }
+
+    pub fn get_entity_health(&self, e: EntityHandle) -> i32 {
+        if !e.is_valid() {
+            return 0;
+        }
+        self.call_i32(hash::GET_ENTITY_HEALTH, &[e.lo, e.hi])
+            .unwrap_or(0)
+    }
+
+    pub fn get_entity_max_health(&self, e: EntityHandle) -> i32 {
+        if !e.is_valid() {
+            return 0;
+        }
+        self.call_i32(hash::GET_ENTITY_MAX_HEALTH, &[e.lo, e.hi])
+            .unwrap_or(0)
+    }
+
+    pub fn set_entity_health(&self, e: EntityHandle, health: i32) {
+        if !e.is_valid() {
+            return;
+        }
+        // Verified 7-slot layout in c_3bf3b90.c:27346: (entity[2], health, killer[2], bool, bool)
+        self.call_void(
+            hash::SET_ENTITY_HEALTH,
+            &[e.lo, e.hi, u64::from(health as u32), 0, 0, 0, 0],
+        );
+    }
+
+    pub fn is_entity_dead(&self, e: EntityHandle) -> bool {
+        !e.is_valid() || self.call_bool(hash::IS_ENTITY_DEAD, &[e.lo, e.hi])
+    }
+
+    pub fn is_entity_on_fire(&self, e: EntityHandle) -> bool {
+        e.is_valid() && self.call_bool(hash::IS_ENTITY_ON_FIRE, &[e.lo, e.hi])
+    }
+
+    pub fn is_entity_a_mission_entity(&self, e: EntityHandle) -> bool {
+        e.is_valid() && self.call_bool(hash::IS_ENTITY_A_MISSION_ENTITY, &[e.lo, e.hi])
+    }
+
+    pub fn get_entity_height_above_ground(&self, e: EntityHandle) -> f32 {
+        if !e.is_valid() {
+            return 0.0;
+        }
+        // Verified 3-slot layout in c_3bf3b90.c:18930: (entity[2], bool)
+        self.call_f32(hash::GET_ENTITY_HEIGHT_ABOVE_GROUND, &[e.lo, e.hi, 0])
+            .unwrap_or(0.0)
+    }
+
+    pub fn has_entity_been_damaged_by_with_type(
+        &self,
+        victim: EntityHandle,
+        source: EntityHandle,
+        damage_type: i32,
+        age_ms: u32,
+    ) -> bool {
+        if !victim.is_valid() || !source.is_valid() {
+            return false;
+        }
+        self.call_bool(
+            hash::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_WITH_DAMAGE_TYPE,
+            &[
+                victim.lo,
+                victim.hi,
+                source.lo,
+                source.hi,
+                u64::from(damage_type as u32),
+                u64::from(age_ms),
+                0,
+                0,
+            ],
+        )
+    }
+
+    // --- Ped state & weapon ---
+
+    pub fn is_ped_human(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_PED_HUMAN, &[ped.lo, ped.hi])
+    }
+
+    pub fn is_ped_a_player(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_PED_A_PLAYER, &[ped.lo, ped.hi])
+    }
+
+    pub fn is_ped_ragdoll(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_PED_RAGDOLL, &[ped.lo, ped.hi])
+    }
+
+    pub fn is_ped_in_melee_combat(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_PED_IN_MELEE_COMBAT, &[ped.lo, ped.hi])
+    }
+
+    pub fn is_ped_in_any_vehicle(&self, ped: EntityHandle) -> bool {
+        // Verified 5-slot layout in c_4bde8f0.c:23857: (ped[2], bool, bool, bool)
+        ped.is_valid() && self.call_bool(hash::IS_PED_IN_ANY_VEHICLE, &[ped.lo, ped.hi, 0, 0, 0])
+    }
+
+    pub fn is_ped_dead_or_dying(&self, ped: EntityHandle) -> bool {
+        // Verified 2-slot layout in c_4bb68f0.c:22955: (ped[2])
+        !ped.is_valid() || self.call_bool(hash::IS_PED_DEAD_OR_DYING, &[ped.lo, ped.hi])
+    }
+
+    pub fn get_ped_health_state(&self, ped: EntityHandle) -> u32 {
+        if !ped.is_valid() {
+            return health_state::DEAD;
+        }
+        self.call_u32(hash::GET_PED_HEALTH_STATE, &[ped.lo, ped.hi])
+            .unwrap_or(health_state::HEALTHY)
+    }
+
+    pub fn was_ped_knocked_out(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::WAS_PED_KNOCKED_OUT, &[ped.lo, ped.hi])
+    }
+
+    pub fn get_ped_last_damage_bone(&self, ped: EntityHandle) -> Option<u32> {
+        if !ped.is_valid() {
+            return None;
+        }
+        let mut bone: u32 = 0;
+        let ok = self.call_bool(
+            hash::GET_PED_LAST_DAMAGE_BONE,
+            &[ped.lo, ped.hi, (&raw mut bone) as usize as u64],
+        );
+        if ok && bone != 0 && bone != INVALID_DAMAGE_BONE {
+            Some(bone)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_selected_ped_weapon(&self, ped: EntityHandle) -> u32 {
+        if !ped.is_valid() {
+            return weapon_hash::UNARMED;
+        }
+        self.call_u32(hash::GET_SELECTED_PED_WEAPON, &[ped.lo, ped.hi])
+            .unwrap_or(weapon_hash::UNARMED)
+    }
+
+    pub fn is_weapon_melee(&self, weapon: u32) -> bool {
+        if weapon == 0 || weapon == weapon_hash::UNARMED {
+            return true;
+        }
+        if self.exists(hash::IS_WEAPON_MELEE_WEAPON) {
+            self.call_bool(hash::IS_WEAPON_MELEE_WEAPON, &[u64::from(weapon)])
+        } else {
+            false
+        }
+    }
+
+    // --- Melee targeting, grapple & action disable flags ---
+
+    pub fn get_melee_target_for_ped(&self, ped: EntityHandle) -> EntityHandle {
+        if !ped.is_valid() {
+            return EntityHandle::ZERO;
+        }
+        self.call_handle(hash::GET_MELEE_TARGET_FOR_PED, &[ped.lo, ped.hi])
+    }
+
+    pub fn get_ped_is_grappling(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::GET_PED_IS_GRAPPLING, &[ped.lo, ped.hi])
+    }
+
+    pub fn get_ped_is_being_grappled(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::GET_PED_IS_BEING_GRAPPLED, &[ped.lo, ped.hi])
+    }
+
+    pub fn get_ped_grapple_state(&self, ped: EntityHandle) -> i32 {
+        if !ped.is_valid() {
+            return -1;
+        }
+        self.call_i32(hash::GET_PED_GRAPPLE_STATE, &[ped.lo, ped.hi])
+            .unwrap_or(-1)
+    }
+
+    pub fn get_ped_grapple_action(&self, ped: EntityHandle) -> u32 {
+        if !ped.is_valid() {
+            return 0;
+        }
+        self.call_u32(hash::GET_PED_GRAPPLE_ACTION, &[ped.lo, ped.hi])
+            .unwrap_or(0)
+    }
+
+    pub fn get_ped_grappler(&self, ped: EntityHandle) -> EntityHandle {
+        if !ped.is_valid() {
+            return EntityHandle::ZERO;
+        }
+        self.call_handle(hash::GET_PED_GRAPPLER, &[ped.lo, ped.hi])
+    }
+
+    pub fn is_ped_performing_melee_action(
+        &self,
+        ped: EntityHandle,
+        query_mask: u32,
+        exact_action: u32,
+    ) -> bool {
+        if !ped.is_valid() {
+            return false;
+        }
+        self.call_bool(
+            hash::IS_PED_PERFORMING_MELEE_ACTION,
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(query_mask),
+                u64::from(exact_action),
+            ],
+        )
+    }
+
+    pub fn set_melee_action_disable_flag(&self, ped: EntityHandle, flag_index: u32) {
+        if !ped.is_valid() || flag_index >= 63 {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_MELEE_ACTION_DISABLE_FLAG,
+            &[ped.lo, ped.hi, u64::from(flag_index)],
+        );
+    }
+
+    pub fn clear_melee_action_disable_flag(&self, ped: EntityHandle, flag_index: u32) {
+        if !ped.is_valid() || flag_index >= 63 {
+            return;
+        }
+        self.call_void(
+            hash::CLEAR_PED_MELEE_ACTION_DISABLE_FLAG,
+            &[ped.lo, ped.hi, u64::from(flag_index)],
+        );
+    }
+
+    pub fn task_put_ped_directly_into_melee(
+        &self,
+        actor: EntityHandle,
+        target: EntityHandle,
+        action_hash: u32,
+    ) -> bool {
+        if !actor.is_valid() || !target.is_valid() || action_hash == 0 {
+            return false;
+        }
+        let params = PutPedDirectlyIntoMeleeParams {
+            actor,
+            target,
+            way: 1,
+            immediate: 1,
+            pad22: 0,
+            action_hash,
+            reserved: [0; 10],
+        };
+        self.call_void(
+            hash::TASK_PUT_PED_DIRECTLY_INTO_MELEE,
+            &[ptr::from_ref(&params) as usize as u64],
+        )
+    }
+
+    // --- Damage scaling & stamina ---
+
+    pub fn get_damage_modifier_for_type(&self, ped: EntityHandle, dmg_type: u32) -> Option<f32> {
+        if !ped.is_valid() {
+            return None;
+        }
+        self.call_f32(
+            hash::GET_DAMAGE_MODIFIER_FOR_DAMAGE_TYPE,
+            &[ped.lo, ped.hi, u64::from(dmg_type)],
+        )
+    }
+
+    pub fn set_damage_modifier_for_type(&self, ped: EntityHandle, dmg_type: u32, scale: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::SET_DAMAGE_MODIFIER_FOR_DAMAGE_TYPE,
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(dmg_type),
+                u64::from(scale.to_bits()),
+            ],
+        );
+    }
+
+    pub fn set_ai_melee_weapon_damage_modifier(&self, scale: f32) {
+        self.call_void(
+            hash::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER,
+            &[u64::from(scale.to_bits())],
+        );
+    }
+
+    pub fn reset_ai_melee_weapon_damage_modifier(&self) {
+        self.call_void(hash::RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER, &[]);
+    }
+
+    pub fn get_stamina_depletion_multiplier(&self, ped: EntityHandle) -> Option<f32> {
+        if !ped.is_valid() {
+            return None;
+        }
+        self.call_f32(hash::GET_STAMINA_DEPLETION_MULTIPLIER, &[ped.lo, ped.hi])
+    }
+
+    pub fn set_stamina_depletion_multiplier(&self, ped: EntityHandle, mult: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::SET_STAMINA_DEPLETION_MULTIPLIER,
+            &[ped.lo, ped.hi, u64::from(mult.max(0.0).to_bits())],
+        );
+    }
+
+    // --- Time scale & unscaled timer ---
+
+    pub fn get_script_time_scale(&self) -> Option<f32> {
+        self.call_f32(hash::GET_SCRIPT_TIME_SCALE, &[])
+    }
+
+    pub fn set_time_scale(&self, scale: f32) {
+        self.call_void(hash::SET_TIME_SCALE, &[u64::from(scale.to_bits())]);
+    }
+
+    pub fn get_unscaled_timer_ms(&self) -> u32 {
+        self.call_i32(hash::GET_GAME_TIMER_NON_SCALED_CLIPPED, &[])
+            .unwrap_or(0) as u32
+    }
+
+    // --- Injuries, blood, sweat, props, rumble ---
+
+    pub fn apply_ped_damage_pack(&self, ped: EntityHandle, pack_hash: u32, delay: f32, mult: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::APPLY_PED_DAMAGE_PACK,
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(pack_hash),
+                u64::from(delay.to_bits()),
+                u64::from(mult.to_bits()),
+            ],
+        );
+    }
+
+    pub fn set_bleeding_wound_effect(
+        &self,
+        ped: EntityHandle,
+        variant: i32,
+        bone_tag: u32,
+        local_pos: Vec3,
+        local_axis: Vec3,
+        intensity: f32,
+    ) {
+        if !ped.is_valid() {
+            return;
+        }
+        let pos = local_pos.to_slots();
+        let axis = local_axis.to_slots();
+        self.call_void(
+            hash::SET_BLEEDING_WOUND_EFFECT_ON_PED,
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(variant as u32),
+                u64::from(bone_tag),
+                pos[0],
+                pos[1],
+                axis[0],
+                axis[1],
+                u64::from(intensity.clamp(0.0, 1.0).to_bits()),
+            ],
+        );
+    }
+
+    pub fn update_bleeding_wound_effect(&self, ped: EntityHandle, intensity: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::UPDATE_BLEEDING_WOUND_EFFECT_ON_PED,
+            &[ped.lo, ped.hi, u64::from(intensity.clamp(0.0, 1.0).to_bits())],
+        );
+    }
+
+    pub fn add_static_blood_splat(&self, pos: Vec3, size: f32) {
+        let p = pos.to_slots();
+        let clamped = size.clamp(0.06, 0.45);
+        // growRate = 0.0 places a fixed-size splat and immediately frees the pool slot.
+        self.call_void(
+            hash::ADD_BLOOD_POOL_AT_COORDS_WITH_PARAMS,
+            &[
+                p[0],
+                p[1],
+                u64::from(clamped.to_bits()),
+                u64::from(clamped.to_bits()),
+                u64::from(0.0_f32.to_bits()),
+                0,
+                0,
+                0,
+            ],
+        );
+    }
+
+    pub fn set_ped_sweat(&self, ped: EntityHandle, amount: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_SWEAT,
+            &[ped.lo, ped.hi, u64::from(amount.clamp(0.0, 100.0).to_bits())],
+        );
+    }
+
+    pub fn knock_off_ped_prop(&self, ped: EntityHandle, hat: bool, glasses: bool, other: bool) {
+        if !ped.is_valid() {
+            return;
+        }
+        // Verified 6-slot wrapper in c_4bb68f0.c:25182: slots [0..2]=ped, [2]=unused, [3]=hat, [4]=glasses, [5]=other
+        self.call_void(
+            hash::KNOCK_OFF_PED_PROP,
+            &[
+                ped.lo,
+                ped.hi,
+                0,
+                u64::from(hat),
+                u64::from(glasses),
+                u64::from(other),
+            ],
+        );
+    }
+
+    pub fn set_control_shake(&self, duration_ms: i32, frequency: i32) {
+        let dur = duration_ms.clamp(20, 400);
+        let freq = frequency.clamp(30, 255);
+        // Verified 3-slot wrapper in c_4bb68f0.c:34054: (padIndex=0, durationMs, frequency)
+        self.call_void(
+            hash::PAD_SET_CONTROL_SHAKE,
+            &[0, u64::from(dur as u32), u64::from(freq as u32)],
+        );
+    }
+
+    // --- Knockdowns, wake-up count, injured locomotion, fighting styles, combat AI ---
+
+    pub fn block_ped_getup_for_time(&self, ped: EntityHandle, ms: i32) {
+        if !ped.is_valid() || ms <= 0 {
+            return;
+        }
+        self.call_void(
+            hash::BLOCK_PED_GETUP_FOR_TIME,
+            &[ped.lo, ped.hi, u64::from(ms as u32)],
+        );
+    }
+
+    pub fn is_ragdoll_timer_active(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_RAGDOLL_TIMER_ACTIVE_FOR_PED, &[ped.lo, ped.hi])
+    }
+
+    /// Sets `KnockedOutWakeUpCount` (`0..=2000`, verified in `c_14d4010.c:64252`).
+    pub fn set_ped_knockout_wakeup_count(&self, ped: EntityHandle, count: u32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_KNOCKOUT_THRESHOLD,
+            &[ped.lo, ped.hi, u64::from(count.min(2000))],
+        );
+    }
+
+    pub fn fake_set_ped_loco_injured(&self, ped: EntityHandle, injured: bool, blend: f32) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(
+            hash::FAKE_SET_PED_LOCO_INJURED,
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(injured),
+                u64::from(blend.to_bits()),
+            ],
+        );
+    }
+
+    pub fn get_ped_brawling_style(&self, ped: EntityHandle) -> u32 {
+        if !ped.is_valid() {
+            return 0;
+        }
+        self.call_u32(hash::GET_PED_BRAWLING_STYLE, &[ped.lo, ped.hi])
+            .unwrap_or(0)
+    }
+
+    pub fn set_ped_brawling_style(&self, ped: EntityHandle, style_hash: u32) {
+        if !ped.is_valid() || style_hash == 0 {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_BRAWLING_STYLE,
+            &[ped.lo, ped.hi, u64::from(style_hash)],
+        );
+    }
+
+    pub fn reset_ped_brawling_style(&self, ped: EntityHandle) {
+        if !ped.is_valid() {
+            return;
+        }
+        self.call_void(hash::RESET_PED_BRAWLING_STYLE, &[ped.lo, ped.hi]);
+    }
+
+    pub fn get_ped_combat_attribute(&self, ped: EntityHandle, attr: u32) -> bool {
+        ped.is_valid()
+            && attr < 0xA3
+            && self.call_bool(hash::GET_PED_COMBAT_ATTRIBUTE, &[ped.lo, ped.hi, u64::from(attr)])
+    }
+
+    pub fn set_ped_combat_attribute(&self, ped: EntityHandle, attr: u32, enabled: bool) {
+        if !ped.is_valid() || attr >= 0xA3 {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_COMBAT_ATTRIBUTES,
+            &[ped.lo, ped.hi, u64::from(attr), u64::from(enabled)],
+        );
+    }
+
+    pub fn get_combat_float(&self, ped: EntityHandle, index: u32) -> Option<f32> {
+        if !ped.is_valid() || index >= 0x55 {
+            return None;
+        }
+        self.call_f32(hash::GET_COMBAT_FLOAT, &[ped.lo, ped.hi, u64::from(index)])
+    }
+
+    pub fn set_combat_float(&self, ped: EntityHandle, index: u32, value: f32) {
+        if !ped.is_valid() || index >= 0x55 {
+            return;
+        }
+        self.call_void(
+            hash::SET_COMBAT_FLOAT,
+            &[ped.lo, ped.hi, u64::from(index), u64::from(value.to_bits())],
+        );
+    }
+
+    pub fn set_ped_combat_info(&self, ped: EntityHandle, profile_hash: u32) {
+        if !ped.is_valid() || profile_hash == 0 {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_COMBAT_INFO,
+            &[ped.lo, ped.hi, u64::from(profile_hash)],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PedPool enumeration (1.0.2.1 build-stamp gated, zero VISE dependency)
+// ---------------------------------------------------------------------------
+
+const K_POOL_RVA: usize = 0x0ABB_6918;
+const K_ENTITY_TO_HANDLE_RVA: usize = 0x01FB_BAC0;
+const K_ENTITY_POS_OFFSET: usize = 0x70;
+const K_INVALID_PED: u32 = 0x1FFFF;
+
+pub struct PedPoolReader {
+    enabled: bool,
+    title_base: usize,
+}
+
+impl PedPoolReader {
+    pub fn new(host: Host) -> Self {
+        let base = host.title_base();
+        let enabled = base > 0x10000 && host.title_timestamp() == K_BUILD_STAMP;
+        Self {
+            enabled,
+            title_base: base,
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Collects live ped handles within `max_radius` meters of `center` (excluding `player`).
+    /// Caps output at `out_limit` entries so every tick stays bounded and fast.
+    pub fn collect_nearby_peds(
+        &self,
+        host: Host,
+        player: EntityHandle,
+        center: Vec3,
+        max_radius: f32,
+        out: &mut Vec<EntityHandle>,
+        out_limit: usize,
+    ) {
+        if !self.enabled || out_limit == 0 {
+            return;
+        }
+        let mem = host.memory();
+        let pool_ptr: usize = match unsafe { mem.read_val::<usize>(self.title_base + K_POOL_RVA) } {
+            Some(p) if p > 0x10000 => p,
+            _ => return,
+        };
+        let (storage, stride, capacity, flags, live_mask) = unsafe {
+            let Some(storage) = mem.read_val::<usize>(pool_ptr) else {
+                return;
+            };
+            let Some(stride) = mem.read_val::<u32>(pool_ptr + 8) else {
+                return;
+            };
+            let Some(capacity) = mem.read_val::<u32>(pool_ptr + 12) else {
+                return;
+            };
+            let Some(flags) = mem.read_val::<usize>(pool_ptr + 0x28) else {
+                return;
+            };
+            let Some(live_mask) = mem.read_val::<u32>(pool_ptr + 0x30) else {
+                return;
+            };
+            (storage, stride, capacity, flags, live_mask)
+        };
+        if storage <= 0x10000
+            || flags <= 0x10000
+            || stride == 0
+            || stride > 0x10000
+            || capacity == 0
+            || capacity > 0x20000
+            || live_mask == 0
+        {
+            return;
+        }
+
+        let max_r2 = max_radius * max_radius;
+        let to_handle_fn = self.title_base + K_ENTITY_TO_HANDLE_RVA;
+
+        for idx in 0..capacity {
+            if out.len() >= out_limit {
+                break;
+            }
+            let Some(entry) = (unsafe { mem.read_val::<u32>(flags + (idx as usize) * 4) }) else {
+                continue;
+            };
+            if (entry & live_mask) != live_mask {
+                continue;
+            }
+            let id = idx | (entry & 0x07FE_0000);
+            if id == K_INVALID_PED {
+                continue;
+            }
+            let ent = storage + (idx as usize) * (stride as usize);
+
+            // Fast spatial pre-filter using packed entity position at +0x70 before invoking
+            // `entity_to_handle` (avoids hundreds of Win64 calls per frame).
+            let mut packed = [0u8; 16];
+            if mem.read(ent + K_ENTITY_POS_OFFSET, &mut packed) {
+                let pos = pengvin_mod::title::unpack(&packed);
+                let dx = pos[0] - center.x;
+                let dy = pos[1] - center.y;
+                let dz = pos[2] - center.z;
+                if dx * dx + dy * dy + dz * dz > max_r2 {
+                    continue;
+                }
+            }
+
+            let mut handle = EntityHandle::ZERO;
+            let call_ok = unsafe {
+                mem.call_win64(
+                    to_handle_fn,
+                    &[ent as u64, (&raw mut handle) as usize as u64, 2],
+                )
+                .is_ok()
+            };
+            if call_ok && handle.is_valid() && handle != player && !out.contains(&handle) {
+                out.push(handle);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Smooth Hit-Stop Timer (`FineTime`, optional, yields cleanly to other mods)
+// ---------------------------------------------------------------------------
+
+const K_FINE_MIN_RVA: usize = 0x0684_7660;
+const K_FINE_SITES: [usize; 2] = [0x0222_607D, 0x0222_609C];
+const K_FINE_REGS: [u8; 2] = [0x0D, 0x1D];
+
+/// Redirects the engine's 1/30 s minimum slowed step to `1e-9` ONLY while a hit-stop pulse is
+/// active, restoring original bytes immediately after. If another mod (e.g. Overkill VI or
+/// Quicksilver) already owns the two sites, `FineTime` yields cleanly and leaves them untouched.
+pub struct FineTime {
+    ready: bool,
+    patched: bool,
+    title_base: usize,
+    saved: [[u8; 8]; 2],
+    patched_code: [[u8; 8]; 2],
+}
+
+impl FineTime {
+    pub fn new(host: Host) -> Self {
+        let mut ft = Self {
+            ready: false,
+            patched: false,
+            title_base: host.title_base(),
+            saved: [[0; 8]; 2],
+            patched_code: [[0; 8]; 2],
+        };
+        ft.try_install(host);
+        ft
+    }
+
+    fn try_install(&mut self, host: Host) {
+        if self.ready || self.title_base <= 0x10000 || host.title_timestamp() != K_BUILD_STAMP {
+            return;
+        }
+        let mem = host.memory();
+        let Some(orig_val) = (unsafe { mem.read_val::<f32>(self.title_base + K_FINE_MIN_RVA) })
+        else {
+            return;
+        };
+        if !orig_val.is_finite() || orig_val <= 0.0 || orig_val > 0.1 {
+            return;
+        }
+
+        let mut expected = [[0u8; 8]; 2];
+        for i in 0..2 {
+            let site = self.title_base + K_FINE_SITES[i];
+            let target = self.title_base + K_FINE_MIN_RVA;
+            let disp = (target as isize - (site + 8) as isize) as i32;
+            expected[i][0] = 0xC5;
+            expected[i][1] = 0xFA;
+            expected[i][2] = 0x10;
+            expected[i][3] = K_FINE_REGS[i];
+            expected[i][4..8].copy_from_slice(&disp.to_le_bytes());
+            let mut got = [0u8; 8];
+            if !mem.read(site, &mut got) || got != expected[i] {
+                return;
+            }
+        }
+
+        let tiny_bytes = 1e-9_f32.to_le_bytes();
+        let Some(stub_addr) = (unsafe { host.hooks().alloc_near_stub(&tiny_bytes) }) else {
+            return;
+        };
+
+        for i in 0..2 {
+            let site = self.title_base + K_FINE_SITES[i];
+            let disp64 = stub_addr as isize - (site + 8) as isize;
+            if disp64 < i32::MIN as isize || disp64 > i32::MAX as isize {
+                return;
+            }
+            self.saved[i] = expected[i];
+            self.patched_code[i] = expected[i];
+            self.patched_code[i][4..8].copy_from_slice(&(disp64 as i32).to_le_bytes());
+        }
+        self.ready = true;
+    }
+
+    pub const fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn set(&mut self, host: Host, on: bool) {
+        if !self.ready || self.patched == on {
+            return;
+        }
+        let mem_ext = host.memory_ext();
+        for i in 0..2 {
+            let site = self.title_base + K_FINE_SITES[i];
+            let expect = if on { &self.saved[i] } else { &self.patched_code[i] };
+            let write = if on { &self.patched_code[i] } else { &self.saved[i] };
+            let ok = unsafe { mem_ext.patch_live(site, Some(expect), write) };
+            if !ok {
+                if on && i == 1 {
+                    let _ = unsafe {
+                        mem_ext.patch_live(
+                            self.title_base + K_FINE_SITES[0],
+                            Some(&self.patched_code[0]),
+                            &self.saved[0],
+                        )
+                    };
+                }
+                if on {
+                    return;
+                }
+            }
+        }
+        self.patched = on;
+    }
+
+    pub fn remove(&mut self, host: Host) {
+        if self.ready {
+            self.set(host, false);
+            self.ready = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joaat_matches_known_combat_profiles() {
+        assert_eq!(joaat(b"GYM_BRO"), combat_profile::GYM_BRO);
+        assert_eq!(joaat(b"BOSS_SHACKFIGHT"), combat_profile::BOSS_SHACKFIGHT);
+        assert_eq!(
+            joaat(b"STRONG_MELEE_STANDARD_PED_AGGRESSIVE"),
+            combat_profile::STRONG_MELEE
+        );
+    }
+
+    #[test]
+    fn vec3_slots_round_trip() {
+        let v = Vec3::new(-123.5, 456.25, 19.75);
+        let slots = v.to_slots();
+        let back = Vec3::from_slots(slots[0], slots[1]);
+        assert_eq!(back.x, v.x);
+        assert_eq!(back.y, v.y);
+        assert_eq!(back.z, v.z);
+    }
+
+    #[test]
+    fn weapon_classification_covers_all_melee_classes() {
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::UNARMED, false),
+            MeleeClass::Unarmed
+        );
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::KNUCKLES, true),
+            MeleeClass::Knuckles
+        );
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::KNIFE_SPRING, true),
+            MeleeClass::LightBlade
+        );
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::MACHETE, true),
+            MeleeClass::HeavyBlade
+        );
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::BAT, true),
+            MeleeClass::LightBlunt
+        );
+        assert_eq!(
+            MeleeClass::classify(weapon_hash::SLEDGEHAMMER, true),
+            MeleeClass::HeavyBlunt
+        );
+        assert_eq!(MeleeClass::classify(0x1234_5678, false), MeleeClass::None);
+    }
+}
