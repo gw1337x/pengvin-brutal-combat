@@ -157,6 +157,7 @@ pub struct Settings {
     pub start_damage_pct: i32,
     pub step_damage_pct: i32,
     pub max_damage_pct: i32,
+    pub min_hits_before_ko: i32,
     pub combo_reset_sec: f32,
     pub scale_blunt_weapons: bool,
     pub scale_blade_weapons: bool,
@@ -207,9 +208,10 @@ impl Default for Settings {
             spare_story_peds: true,
 
             scaling_enabled: true,
-            start_damage_pct: 20,
-            step_damage_pct: 8,
-            max_damage_pct: 100,
+            start_damage_pct: 10,
+            step_damage_pct: 5,
+            max_damage_pct: 60,
+            min_hits_before_ko: 4,
             combo_reset_sec: 8.0,
             scale_blunt_weapons: true,
             scale_blade_weapons: false,
@@ -253,6 +255,7 @@ impl Settings {
         self.start_damage_pct = self.start_damage_pct.clamp(5, 100);
         self.step_damage_pct = self.step_damage_pct.clamp(1, 30);
         self.max_damage_pct = self.max_damage_pct.clamp(20, 200).max(self.start_damage_pct);
+        self.min_hits_before_ko = self.min_hits_before_ko.clamp(0, 15);
         self.combo_reset_sec = clamp_f32(self.combo_reset_sec, 2.0, 30.0, 8.0);
         self.hitstop_duration_ms = self.hitstop_duration_ms.clamp(15, 200);
         self.hitstop_time_scale = clamp_f32(self.hitstop_time_scale, 0.05, 0.80, 0.15);
@@ -274,6 +277,7 @@ impl Settings {
             && self.start_damage_pct == o.start_damage_pct
             && self.step_damage_pct == o.step_damage_pct
             && self.max_damage_pct == o.max_damage_pct
+            && self.min_hits_before_ko == o.min_hits_before_ko
             && (self.combo_reset_sec - o.combo_reset_sec).abs() < 1e-3
             && self.scale_blunt_weapons == o.scale_blunt_weapons
             && self.scale_blade_weapons == o.scale_blade_weapons
@@ -319,6 +323,7 @@ impl Settings {
              StartDamagePct={}\n\
              StepDamagePct={}\n\
              MaxDamagePct={}\n\
+             MinHitsBeforeKo={}\n\
              ComboResetSec={:.1}\n\
              ScaleBluntWeapons={}\n\
              ScaleBladeWeapons={}\n\n\
@@ -359,6 +364,7 @@ impl Settings {
             s.start_damage_pct,
             s.step_damage_pct,
             s.max_damage_pct,
+            s.min_hits_before_ko,
             s.combo_reset_sec,
             s.scale_blunt_weapons,
             s.scale_blade_weapons,
@@ -435,6 +441,7 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
             "startdamagepct" => match val.parse::<i32>() { Ok(n) => s.start_damage_pct = n, Err(_) => bad = true },
             "stepdamagepct" => match val.parse::<i32>() { Ok(n) => s.step_damage_pct = n, Err(_) => bad = true },
             "maxdamagepct" => match val.parse::<i32>() { Ok(n) => s.max_damage_pct = n, Err(_) => bad = true },
+            "minhitsbeforeko" => match val.parse::<i32>() { Ok(n) => s.min_hits_before_ko = n, Err(_) => bad = true },
             "comboresetsec" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.combo_reset_sec = n, _ => bad = true },
             "scalebluntweapons" => match parse_bool(val) { Some(b) => s.scale_blunt_weapons = b, None => bad = true },
             "scalebladeweapons" => match parse_bool(val) { Some(b) => s.scale_blade_weapons = b, None => bad = true },
@@ -565,6 +572,7 @@ mod tests {
             start_damage_pct: 15,
             step_damage_pct: 12,
             max_damage_pct: 140,
+            min_hits_before_ko: 6,
             combo_reset_sec: 12.5,
             scale_blunt_weapons: false,
             scale_blade_weapons: true,

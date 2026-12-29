@@ -34,6 +34,7 @@ struct ConfigIds {
     start_damage_pct: Option<ConfigId>,
     step_damage_pct: Option<ConfigId>,
     max_damage_pct: Option<ConfigId>,
+    min_hits_before_ko: Option<ConfigId>,
     combo_reset_sec: Option<ConfigId>,
     scale_blunt_weapons: Option<ConfigId>,
     scale_blade_weapons: Option<ConfigId>,
@@ -143,6 +144,7 @@ impl BrutalCombatMod {
             start_damage_pct: i(ids.start_damage_pct, d.start_damage_pct),
             step_damage_pct: i(ids.step_damage_pct, d.step_damage_pct),
             max_damage_pct: i(ids.max_damage_pct, d.max_damage_pct),
+            min_hits_before_ko: i(ids.min_hits_before_ko, d.min_hits_before_ko),
             combo_reset_sec: f(ids.combo_reset_sec, d.combo_reset_sec),
             scale_blunt_weapons: b(ids.scale_blunt_weapons, d.scale_blunt_weapons),
             scale_blade_weapons: b(ids.scale_blade_weapons, d.scale_blade_weapons),
@@ -232,6 +234,7 @@ impl BrutalCombatMod {
         si(ids.start_damage_pct, s.start_damage_pct);
         si(ids.step_damage_pct, s.step_damage_pct);
         si(ids.max_damage_pct, s.max_damage_pct);
+        si(ids.min_hits_before_ko, s.min_hits_before_ko);
         sf(ids.combo_reset_sec, s.combo_reset_sec);
         sb(ids.scale_blunt_weapons, s.scale_blunt_weapons);
         sb(ids.scale_blade_weapons, s.scale_blade_weapons);
@@ -445,6 +448,17 @@ impl NativeMod for BrutalCombatMod {
                 20,
                 200,
                 5,
+                None,
+                0,
+            ),
+            min_hits_before_ko: cfg.register_int(
+                "min_hits_before_ko",
+                "Min Hits Before Instant KO",
+                "Suppress 1-2 hit instant melee KOs, sprint sucker-punches, and environmental KOs until this many hits land (0 = vanilla).",
+                i64::from(d.min_hits_before_ko),
+                0,
+                15,
+                1,
                 None,
                 0,
             ),

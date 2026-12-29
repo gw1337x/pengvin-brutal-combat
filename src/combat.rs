@@ -1440,20 +1440,56 @@ impl CombatEngine {
         cfg: Settings,
         now_ms: u32,
     ) {
-        let mut desired: Vec<u32> = Vec::with_capacity(8);
+        let mut desired: Vec<u32> = Vec::with_capacity(12);
+
+        let target_info = melee_target
+            .is_valid()
+            .then(|| self.opponents.get(&melee_target))
+            .flatten();
+        let target_spared = !cfg.training_mode
+            && target_info.is_some_and(|o| !o.is_human || (cfg.spare_story_peds && o.is_spared));
+        let target_downed = melee_target.is_valid()
+            && (n.get_ped_health_state(melee_target) >= health_state::DOWNED
+                || n.is_ped_ragdoll(melee_target)
+                || n.is_entity_dead(melee_target));
+
+        // 0. Prevent 1-2 hit instant KOs (sucker punches, sprint punches, environmental slams,
+        //    stealth KOs) until the target has actually taken `min_hits_before_ko` strikes.
+        let weapon_guarded = match weapon_class {
+            MeleeClass::Unarmed | MeleeClass::Knuckles => true,
+            MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
+            MeleeClass::LightBlade | MeleeClass::HeavyBlade => {
+                cfg.scale_blade_weapons || cfg.prolonged_blade_fights
+            }
+            MeleeClass::None => false,
+        };
+        if cfg.scaling_enabled
+            && cfg.min_hits_before_ko > 0
+            && weapon_guarded
+            && !target_spared
+            && !target_downed
+        {
+            let target_hits = target_info.map_or(0, |o| o.hits_taken) as i32;
+            let low_hp = target_info
+                .is_some_and(|o| (o.last_hp as f32) <= (o.max_hp as f32) * 0.25);
+            if target_hits < cfg.min_hits_before_ko && !low_hp {
+                desired.push(adf::KNOCKOUT);
+                desired.push(adf::KNOCKOUT_MELEE);
+                desired.push(adf::KNOCKOUT_ENVIRONMENTAL);
+                desired.push(adf::STEALTH_KILL);
+                if !weapon_class.is_blade() {
+                    desired.push(adf::EXECUTION_KILL);
+                }
+            }
+        }
 
         // 1. Prolonged blade fights: suppress instant stab execution until the opponent is low HP
         //    or already downed/ragdolled (so ground-stabs on downed NPCs always work cleanly).
-        if cfg.prolonged_blade_fights && weapon_class.is_blade() {
-            let target_downed = melee_target.is_valid()
-                && (n.get_ped_health_state(melee_target) >= health_state::DOWNED
-                    || n.is_ped_ragdoll(melee_target)
-                    || n.is_entity_dead(melee_target));
-            let allow_finisher = target_downed
-                || (melee_target.is_valid()
-                    && self.opponents.get(&melee_target).is_some_and(|o| {
-                        o.hits_taken >= 4 && (o.last_hp as f32) <= (o.max_hp as f32) * 0.30
-                    }));
+        if cfg.prolonged_blade_fights && weapon_class.is_blade() && !target_downed {
+            let min_hits = cfg.min_hits_before_ko.max(4) as u32;
+            let allow_finisher = target_info.is_some_and(|o| {
+                o.hits_taken >= min_hits && (o.last_hp as f32) <= (o.max_hp as f32) * 0.30
+            });
             if !allow_finisher {
                 desired.push(adf::EXECUTION_KILL);
             }
