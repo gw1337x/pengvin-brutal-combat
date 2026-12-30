@@ -2787,6 +2787,82 @@ mod tests {
     }
 
     #[test]
+    fn shared_tuning_restores_once_and_respects_external_edits() {
+        use crate::natives::hash;
+        use pengvin_mod::hooks::{Natives, NativesApi};
+        use std::cell::Cell;
+        thread_local! {
+            static CHARGE: Cell<u64> = const { Cell::new(0) };
+            static FLEE: Cell<u64> = const { Cell::new(0.75f32.to_bits() as u64) };
+        }
+        extern "C" fn resolve(_: pengvin_mod::Utf8) -> u64 {
+            0
+        }
+        extern "C" fn exists(_: u64) -> bool {
+            true
+        }
+        extern "C" fn on_script_thread() -> bool {
+            true
+        }
+        extern "C" fn script_thread() -> usize {
+            1
+        }
+        unsafe extern "C" fn invoke(
+            hash: u64,
+            args: *const u64,
+            len: usize,
+            out: *mut u64,
+            cap: usize,
+        ) -> bool {
+            // The mock supports one attribute and one float. Reject all other reads.
+            let args = unsafe { std::slice::from_raw_parts(args, len) };
+            let (cell, set) = match (hash, args.get(2).copied().map(|v| v as u32)) {
+                (hash::GET_PED_COMBAT_ATTRIBUTE, Some(combat_attr::CAN_CHARGE)) => (&CHARGE, false),
+                (hash::SET_PED_COMBAT_ATTRIBUTES, Some(combat_attr::CAN_CHARGE)) => (&CHARGE, true),
+                (hash::GET_COMBAT_FLOAT, Some(combat_float::CHANCE_LAST_MAN_FLEE)) => {
+                    (&FLEE, false)
+                }
+                (hash::SET_COMBAT_FLOAT, Some(combat_float::CHANCE_LAST_MAN_FLEE)) => (&FLEE, true),
+                _ => return false,
+            };
+            if set && len == 4 {
+                cell.set(args[3]);
+            } else if !set && cap == 1 {
+                unsafe { out.write(cell.get()) };
+            } else {
+                return false;
+            }
+            true
+        }
+
+        let n = TitleNatives::new(Natives::new(NativesApi {
+            resolve,
+            exists,
+            invoke,
+            on_script_thread,
+            script_thread,
+        }));
+        let ped = EntityHandle { lo: 1, hi: 2 };
+        let mut tuning = SavedCombatTuning::default();
+        let attrs = [
+            (combat_attr::CAN_CHARGE, true),
+            (combat_attr::ALWAYS_FIGHT, true),
+        ];
+        let floats = [(combat_float::CHANCE_LAST_MAN_FLEE, 0.0)];
+        tuning.apply(n, ped, &attrs, &floats);
+        tuning.apply(n, ped, &attrs, &floats);
+        assert_eq!(tuning.attrs.len(), 1);
+        assert_eq!(tuning.floats.len(), 1);
+        assert_eq!((CHARGE.get(), FLEE.get()), (1, 0));
+        tuning.restore(n, ped);
+        assert_eq!((CHARGE.get(), FLEE.get()), (0, 0.75f32.to_bits() as u64));
+        tuning.apply(n, ped, &attrs, &floats);
+        FLEE.set(0.25f32.to_bits() as u64);
+        tuning.restore(n, ped);
+        assert_eq!((CHARGE.get(), FLEE.get()), (0, 0.25f32.to_bits() as u64));
+    }
+
+    #[test]
     fn pcf_ownership_snapshots_and_restores_exact_originals() {
         let fake = std::cell::RefCell::new(HashMap::from([(94u32, false), (497u32, true)]));
         let mut po = PcfOwnership::default();

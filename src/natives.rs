@@ -558,7 +558,7 @@ const _: () = assert!(size_of::<RagdollRequest>() == 0x80);
 // Verified 1.0.2.1 native hashes
 // ---------------------------------------------------------------------------
 
-mod hash {
+pub(crate) mod hash {
     // Player / Screen / Session state
     pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
     pub const IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
