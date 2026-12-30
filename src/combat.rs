@@ -511,6 +511,86 @@ impl SavedCombatTuning {
     }
 }
 
+/// Tracks the last value we wrote, separately for every fighter.
+#[derive(Default)]
+struct FightSweat {
+    amount: f32,
+    hair: bool,
+    last_ms: u32,
+}
+
+impl FightSweat {
+    fn release_hair(&mut self, n: TitleNatives, ped: EntityHandle) {
+        if std::mem::take(&mut self.hair) {
+            n.set_hair_wetness(ped, 0.0);
+        }
+    }
+
+    fn release(&mut self, n: TitleNatives, ped: EntityHandle) {
+        self.release_hair(n, ped);
+        let last = std::mem::take(&mut self.amount);
+        if last > 0.0 && n.ped_sweat(ped) == Some(last) {
+            n.release_ped_sweat(ped);
+        }
+    }
+
+    fn apply(&mut self, n: TitleNatives, ped: EntityHandle, amount: f32, hair: bool, now: u32) {
+        // Leave pre-existing sweat and subsequent changes from other writers alone.
+        if n.ped_sweat(ped) != Some(self.amount) {
+            self.amount = 0.0;
+            self.release_hair(n, ped);
+            return;
+        }
+        if n.set_ped_sweat(ped, amount) {
+            self.amount = amount;
+            self.last_ms = now;
+            if hair && amount >= 36.0 {
+                self.hair |= n.set_hair_wetness(ped, amount);
+            } else {
+                self.release_hair(n, ped);
+            }
+        }
+    }
+
+    fn hit(&mut self, n: TitleNatives, ped: EntityHandle, increment: f32, hair: bool, now: u32) {
+        self.apply(n, ped, (self.amount + increment).min(100.0), hair, now);
+    }
+
+    fn tick(
+        &mut self,
+        n: TitleNatives,
+        ped: EntityHandle,
+        cfg: Settings,
+        fighting: bool,
+        now: u32,
+    ) {
+        if self.amount <= 0.0 {
+            return;
+        }
+        if !cfg.fight_sweat {
+            self.release(n, ped);
+            return;
+        }
+        if !cfg.sweaty_hair {
+            self.release_hair(n, ped);
+        }
+        if fighting {
+            self.last_ms = now;
+            return;
+        }
+        // Match the old 60 fps fade speed, limiting native writes to 10 Hz.
+        let elapsed = now.wrapping_sub(self.last_ms);
+        if elapsed >= 100 {
+            let next = self.amount - elapsed as f32 * 0.009;
+            if next <= 0.0 {
+                self.release(n, ped);
+            } else {
+                self.apply(n, ped, next, cfg.sweaty_hair, now);
+            }
+        }
+    }
+}
+
 struct TrackedOpponent {
     handle: EntityHandle,
     last_hp: i32,
@@ -526,7 +606,7 @@ struct TrackedOpponent {
     last_stumble_ms: u32,
     rocked_until_ms: u32,
     bleed_intensity: f32,
-    sweat: f32,
+    sweat: FightSweat,
     props_knocked: bool,
     groggy_applied: bool,
     exec_vuln_applied: bool,
@@ -557,7 +637,7 @@ pub struct CombatEngine {
     move_down: bool,
     last_move: u32,
     player_last_hp: i32,
-    player_sweat: f32,
+    player_sweat: FightSweat,
     player_flags: FlagOwnership,
     player_scale: PlayerScaleGuard,
     stamina: StaminaGuard,
@@ -595,7 +675,7 @@ impl CombatEngine {
             move_down: false,
             last_move: 0,
             player_last_hp: 0,
-            player_sweat: 0.0,
+            player_sweat: FightSweat::default(),
             player_flags: FlagOwnership::default(),
             player_scale: PlayerScaleGuard::default(),
             stamina: StaminaGuard::default(),
@@ -721,6 +801,7 @@ impl CombatEngine {
 
         let player = self.player;
         if player.is_valid() && n.does_entity_exist(player) {
+            self.player_sweat.release(n, player);
             self.player_flags
                 .clear_all(|f| n.clear_melee_action_disable_flag(player, f));
             if self.stance_forced {
@@ -744,7 +825,7 @@ impl CombatEngine {
         self.clear_all_opponents(n);
         self.ground_pound.reset();
         self.combo.reset();
-        self.player_sweat = 0.0;
+        self.player_sweat = FightSweat::default();
     }
 
     pub fn shutdown(&mut self, host: Host) {
@@ -771,6 +852,7 @@ impl CombatEngine {
             return;
         }
         let h = opp.handle;
+        opp.sweat.release(n, h);
         opp.flags
             .clear_all(|f| n.clear_melee_action_disable_flag(h, f));
         opp.target_flags
@@ -822,7 +904,8 @@ impl CombatEngine {
     pub fn tick(&mut self, host: Host, cfg: Settings, player_ready: bool) {
         let n = TitleNatives::new(host.natives());
 
-        let any_active_state = self.reach.active()
+        let any_active_state = self.player_sweat.amount > 0.0
+            || self.reach.active()
             || self.concussion.active()
             || self.ground_stab_table.is_swapped()
             || self.player_scale.active
@@ -879,6 +962,7 @@ impl CombatEngine {
             self.clear_all_opponents(n);
             self.player_last_hp = 0;
             self.player_scale.restore(n);
+            self.player_sweat.release(n, player);
             self.player_flags
                 .clear_all(|f| n.clear_melee_action_disable_flag(player, f));
             if self.stance_forced {
@@ -894,14 +978,12 @@ impl CombatEngine {
         if self.combo.expire_if_idle(now_ms, cfg.combo_reset_sec) && cfg.debug_log {
             host.log(LogLevel::Debug, "Combo expired after inactivity");
         }
-        if self.player_sweat > 0.0 && !n.is_ped_in_melee_combat(player) {
-            self.player_sweat = (self.player_sweat - 0.15).max(0.0);
-        }
 
         // 4. Determine player's active melee weapon class, active CMeleeAction, & melee target.
         let weapon = n.get_selected_ped_weapon(player);
         let weapon_class = MeleeClass::classify(weapon, n.is_weapon_melee(weapon));
         let in_melee = n.is_ped_in_melee_combat(player);
+        self.player_sweat.tick(n, player, cfg, in_melee, now_ms);
         let melee_target = n.get_melee_target_for_ped(player);
         let is_grappling = n.get_ped_is_grappling(player);
         let active_action = self.pool.active_melee_action(host, player);
@@ -1295,7 +1377,7 @@ impl CombatEngine {
                 last_stumble_ms: 0,
                 rocked_until_ms: 0,
                 bleed_intensity: 0.0,
-                sweat: 0.0,
+                sweat: FightSweat::default(),
                 props_knocked: false,
                 groggy_applied: false,
                 exec_vuln_applied: false,
@@ -1823,11 +1905,15 @@ impl CombatEngine {
                 continue;
             }
             let Some(opp_pos) = n.get_entity_coords(h, false) else {
+                if let Some(opp) = self.opponents.get_mut(&h) {
+                    opp.sweat.release(n, h);
+                }
                 continue;
             };
             let dist = player_pos.dist(opp_pos);
             if dist > 22.0 {
                 if let Some(opp) = self.opponents.get_mut(&h) {
+                    opp.sweat.release(n, h);
                     Self::release_brawl(n, opp);
                 }
                 continue;
@@ -1857,6 +1943,7 @@ impl CombatEngine {
                 self.apply_opponent_rules(n, h, cfg);
             }
             if let Some(opp) = self.opponents.get_mut(&h) {
+                opp.sweat.tick(n, h, cfg, fighting, now_ms);
                 if !fighting {
                     Self::release_brawl(n, opp);
                 } else {
@@ -2239,17 +2326,10 @@ impl CombatEngine {
 
         // Progressive fight sweat on both fighters.
         if cfg.fight_sweat {
-            self.player_sweat = (self.player_sweat + 12.0).min(100.0);
-            n.set_ped_sweat(player, self.player_sweat);
-            if cfg.sweaty_hair && self.player_sweat >= 36.0 {
-                n.set_hair_wetness(player, self.player_sweat);
-            }
+            self.player_sweat
+                .hit(n, player, 12.0, cfg.sweaty_hair, now_ms);
             if let Some(opp) = self.opponents.get_mut(&victim) {
-                opp.sweat = (opp.sweat + 18.0).min(100.0);
-                n.set_ped_sweat(victim, opp.sweat);
-                if cfg.sweaty_hair && opp.sweat >= 36.0 {
-                    n.set_hair_wetness(victim, opp.sweat);
-                }
+                opp.sweat.hit(n, victim, 18.0, cfg.sweaty_hair, now_ms);
             }
         }
 
@@ -2784,6 +2864,100 @@ mod tests {
         clears.sort();
         assert_eq!(clears, vec![5, 23]);
         assert!(fo.is_empty());
+    }
+
+    #[test]
+    fn fight_sweat_fades_releases_and_respects_other_writers() {
+        use crate::natives::hash;
+        use pengvin_mod::hooks::{Natives, NativesApi};
+        use std::cell::Cell;
+        thread_local! {
+            static AMOUNT: Cell<f32> = const { Cell::new(0.0) };
+            static FORCED: Cell<bool> = const { Cell::new(false) };
+            static HAIR: Cell<f32> = const { Cell::new(0.0) };
+            static WRITES: Cell<usize> = const { Cell::new(0) };
+        }
+        extern "C" fn resolve(_: pengvin_mod::Utf8) -> u64 {
+            0
+        }
+        extern "C" fn exists(_: u64) -> bool {
+            true
+        }
+        extern "C" fn on_script_thread() -> bool {
+            true
+        }
+        extern "C" fn script_thread() -> usize {
+            1
+        }
+        unsafe extern "C" fn invoke(
+            h: u64,
+            args: *const u64,
+            len: usize,
+            out: *mut u64,
+            cap: usize,
+        ) -> bool {
+            let args = unsafe { std::slice::from_raw_parts(args, len) };
+            match (h, args) {
+                (hash::GET_PED_SWEAT, [1, 2]) if cap == 1 => {
+                    unsafe { out.write(AMOUNT.get().to_bits().into()) };
+                    return true;
+                }
+                (hash::SET_PED_SWEAT, [1, 2, value]) => {
+                    let v = f32::from_bits(*value as u32);
+                    FORCED.set(v >= 0.0);
+                    if v >= 0.0 {
+                        AMOUNT.set(v);
+                    }
+                }
+                (hash::CLEAR_PED_SWEAT, [1, 2]) => AMOUNT.set(0.0),
+                (hash::HAIR_WETNESS, [1, 2, value]) => HAIR.set(f32::from_bits(*value as u32)),
+                _ => return false,
+            }
+            WRITES.set(WRITES.get() + 1);
+            true
+        }
+        let n = TitleNatives::new(Natives::new(NativesApi {
+            resolve,
+            exists,
+            invoke,
+            on_script_thread,
+            script_thread,
+        }));
+        let ped = EntityHandle { lo: 1, hi: 2 };
+        let mut cfg = Settings {
+            sweaty_hair: true,
+            ..Settings::default()
+        };
+        let mut sweat = FightSweat::default();
+        for i in 0..3 {
+            sweat.hit(n, ped, 12.0, true, i * 100);
+        }
+        assert!(FORCED.get() && AMOUNT.get() == 36.0 && HAIR.get() > 0.0);
+        sweat.tick(n, ped, cfg, true, 5000);
+        assert_eq!(AMOUNT.get(), 36.0);
+        cfg.sweaty_hair = false;
+        sweat.tick(n, ped, cfg, true, 5050);
+        assert_eq!(HAIR.get(), 0.0);
+        sweat.tick(n, ped, cfg, false, 6050);
+        assert_eq!(AMOUNT.get(), 27.0);
+        sweat.tick(n, ped, cfg, false, 10050);
+        assert!(!FORCED.get() && AMOUNT.get() == 0.0);
+        sweat.hit(n, ped, 18.0, true, 11000);
+        sweat.hit(n, ped, 18.0, true, 11500);
+        cfg.fight_sweat = false;
+        sweat.tick(n, ped, cfg, true, 11501);
+        assert!(!FORCED.get() && AMOUNT.get() == 0.0 && HAIR.get() == 0.0);
+        let writes = WRITES.get();
+        sweat.release(n, ped);
+        assert_eq!(WRITES.get(), writes);
+        AMOUNT.set(15.0);
+        sweat.hit(n, ped, 12.0, false, 12000);
+        assert_eq!(WRITES.get(), writes);
+        AMOUNT.set(0.0);
+        sweat.hit(n, ped, 12.0, false, 13000);
+        AMOUNT.set(55.0);
+        sweat.release(n, ped);
+        assert!(FORCED.get() && AMOUNT.get() == 55.0);
     }
 
     #[test]

@@ -649,6 +649,8 @@ pub(crate) mod hash {
     pub const SET_BLEEDING_WOUND_EFFECT_ON_PED: u64 = 0x18E4_6995_002A_B260;
     pub const UPDATE_BLEEDING_WOUND_EFFECT_ON_PED: u64 = 0x726E_E0B6_994E_3488;
     pub const ADD_BLOOD_POOL_AT_COORDS_WITH_PARAMS: u64 = 0x8A54_2395_08F7_D679;
+    pub const GET_PED_SWEAT: u64 = 0x3EBF_ABE9_D5A7_677E;
+    pub const CLEAR_PED_SWEAT: u64 = 0xEBD9_4156_96AC_CF5C;
     pub const SET_PED_SWEAT: u64 = 0xA69C_82E0_D84F_BFA0;
     /// Mislabeled `APPLY_PED_BLOOD_DAMAGE_BY_ZONE` in older lists; binary-verified to drive
     /// `hairmessiness` (`0x90de100d`) — used strictly for fight hair dishevelment.
@@ -1345,17 +1347,24 @@ impl TitleNatives {
         );
     }
 
-    pub fn set_ped_sweat(&self, ped: EntityHandle, amount: f32) {
-        if !ped.is_valid() {
-            return;
-        }
+    pub fn ped_sweat(&self, ped: EntityHandle) -> Option<f32> {
+        self.call_f32(hash::GET_PED_SWEAT, &[ped.lo, ped.hi])
+    }
+
+    pub fn set_ped_sweat(&self, ped: EntityHandle, amount: f32) -> bool {
         self.call_void(
             hash::SET_PED_SWEAT,
-            &[
-                ped.lo,
-                ped.hi,
-                u64::from(amount.clamp(0.0, 100.0).to_bits()),
-            ],
+            &[ped.lo, ped.hi, amount.clamp(0.0, 100.0).to_bits().into()],
+        )
+    }
+
+    pub fn release_ped_sweat(&self, ped: EntityHandle) {
+        // CLEAR zeroes the intensity. Only a negative SET releases the override
+        // so the title can control sweat again.
+        self.call_void(hash::CLEAR_PED_SWEAT, &[ped.lo, ped.hi]);
+        self.call_void(
+            hash::SET_PED_SWEAT,
+            &[ped.lo, ped.hi, (-1.0f32).to_bits().into()],
         );
     }
 
@@ -2394,12 +2403,12 @@ impl TitleNatives {
         }
     }
 
-    pub fn set_hair_wetness(&self, ped: EntityHandle, sweat: f32) {
+    pub fn set_hair_wetness(&self, ped: EntityHandle, sweat: f32) -> bool {
         let intensity = (sweat * 0.0075).clamp(0.0, 0.75);
         self.call_void(
             hash::HAIR_WETNESS,
             &[ped.lo, ped.hi, intensity.to_bits().into()],
-        );
+        )
     }
 
     pub fn try_special_move(&self, ped: EntityHandle, action: u32) -> bool {
