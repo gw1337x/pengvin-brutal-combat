@@ -413,8 +413,9 @@ impl NativeMod for BrutalCombatMod {
         host.log(
             LogLevel::Info,
             &format!(
-                "Brutal Combat v{VERSION_STR} initialized (ped_pool={})",
-                engine.ped_pool_available()
+                "Brutal Combat v{VERSION_STR} initialized (ped_pool={}, ground_stab_table={})",
+                engine.ped_pool_available(),
+                engine.ground_stab_table_available()
             ),
         );
         Ok(Self {
@@ -712,7 +713,7 @@ impl NativeMod for BrutalCombatMod {
             ground_stabs: cfg.register_bool(
                 "ground_stabs",
                 "Ground-Stabs Instead of Stomping",
-                "Swap stomps on downed or dead NPCs into ground-stab/chop animations when holding any blade.",
+                "Replace stomps on downed or dead NPCs with ground-stabs (knives), ground-chops (machete/cleaver), and ground-blows (one-handed tools/baton).",
                 d.ground_stabs,
                 None,
                 0,

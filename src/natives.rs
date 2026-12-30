@@ -224,10 +224,36 @@ pub mod melee_action_mask {
     pub const ANY: u32 = 0x8000;
 }
 
-/// Verified 1.0.2.1 ground stomp / stab / chop melee action hashes.
+/// Verified 1.0.2.1 ground stomp / stab / chop / 1-hand blunt blow melee action hashes
+/// (index-matched 1:1 with `STOMPS` for front/back/side downed postures).
 pub const STOMP_ACTIONS: [u32; 3] = [0x8E10_6171, 0xDE10_F0E9, 0x313D_3654];
 pub const KNIFE_GROUND_STABS: [u32; 3] = [0x0118_1B90, 0x52B7_3ECD, 0x7326_7FAB];
 pub const HEAVY_BLADE_GROUND_CHOPS: [u32; 3] = [0x0C34_2F4E, 0xFA58_8B97, 0x2DE2_72AA];
+pub const ONE_HAND_BLUNT_GROUND_BLOWS: [u32; 3] = [0x16B7_61EF, 0xAE9C_91AB, 0xC4CA_BE07];
+
+/// One-handed blunt tools & baton whose vanilla ground attack falls back to stomping
+/// (two-handed bats, pipes, shovels, and golf clubs already swing on downed targets).
+pub const fn is_one_hand_blunt_tool(hash: u32) -> bool {
+    use weapon_hash as w;
+    matches!(
+        hash,
+        w::BATON
+            | w::BATON_ALT
+            | w::HAMMER_CLAW
+            | w::HAMMER_CLUB
+            | w::HAMMER_ALT
+            | w::CROWBAR
+            | w::CROWBAR_ALT
+            | w::MALLET
+            | w::PIPE_WRENCH
+            | w::TORQUE_WRENCH
+            | w::WRENCH
+            | 0x3BB4_EDF6
+            | 0x573F_E73A
+            | 0x2ADA_4BA0
+            | 0x5357_41A4
+    )
+}
 
 /// Verified 1.0.2.1 `vfxbloodinfo` / damage pack hashes.
 pub const DAMAGE_PACK_HEAD_NECK: u32 = 0xCE0C_A3B7;
@@ -1067,8 +1093,8 @@ impl TitleNatives {
             pad22: 0,
             action_hash,
             wrapper_flags: 0,
-            override_f0: -1.0,
-            override_f1: -1.0,
+            override_f0: 0.0,
+            override_f1: 0.0,
             reserved34: 0,
             branch_timeout_sec: 0.0,
             desired_tag_hash: 0,
@@ -1684,6 +1710,256 @@ impl EnvMeleeGuard {
 }
 
 // ---------------------------------------------------------------------------
+// Engine-Native CMeleeAction Ground-Stab Table Swap (1.0.2.1, 100% reversible)
+// ---------------------------------------------------------------------------
+
+/// Verified 1.0.2.1 `DAT_14abb6490` (global melee action manager) and `SortedTable_FindPtrByHash`.
+const K_MELEE_MOVES_MANAGER_RVA: usize = 0x0ABB_6490;
+const K_SORTED_TABLE_FIND_RVA: usize = 0x013D_7DC0;
+const K_SORTED_TABLE_SIG: [u8; 13] = [
+    0x56, 0x44, 0x0F, 0xB7, 0x81, 0xA8, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xC0, 0x74,
+];
+const K_MOVE_BODY_OFFSET: usize = 0x20;
+const K_MOVE_BODY_SIZE: usize = 0xB0;
+const K_MOVE_KIND_OFFSET: usize = 0xA0;
+const K_KIND_STOMP: u32 = 0xD588_5313;
+const K_KIND_STRIKE: u32 = 0xE510_5CF7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundStrikePool {
+    Stabs,
+    Chops,
+    Blows,
+}
+
+impl GroundStrikePool {
+    pub const fn hashes(self) -> &'static [u32; 3] {
+        match self {
+            Self::Stabs => &KNIFE_GROUND_STABS,
+            Self::Chops => &HEAVY_BLADE_GROUND_CHOPS,
+            Self::Blows => &ONE_HAND_BLUNT_GROUND_BLOWS,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stabs => "knife ground-stabs",
+            Self::Chops => "heavy-blade ground-chops",
+            Self::Blows => "one-handed blunt ground-blows",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SavedStompSlot {
+    addr: usize,
+    was: [u8; K_MOVE_BODY_SIZE],
+    now: [u8; K_MOVE_BODY_SIZE],
+}
+
+impl Default for SavedStompSlot {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            was: [0u8; K_MOVE_BODY_SIZE],
+            now: [0u8; K_MOVE_BODY_SIZE],
+        }
+    }
+}
+
+/// Temporarily swaps the title's 3 stomp `CMeleeAction` definitions (`+0x20..+0xD0`, preserving
+/// each entry's name hash at `+0x10` and table order) with the index-matched knife stab,
+/// heavy-blade chop, or one-handed blunt blow definitions while the player holds a matching
+/// weapon. Cooperates cleanly with other mods (e.g. Enhanced Gore) by checking `+0xA0` before
+/// swapping and verifying exact byte ownership before restoring.
+pub struct GroundStabTable {
+    supported: bool,
+    title_base: usize,
+    active_pool: Option<GroundStrikePool>,
+    saved: [SavedStompSlot; 3],
+    logged_once: bool,
+    last_check_ms: u32,
+}
+
+impl GroundStabTable {
+    pub fn new(host: Host) -> Self {
+        let base = host.title_base();
+        let mut supported = false;
+        if base > 0x10000 && host.title_timestamp() == K_BUILD_STAMP {
+            let mut sig = [0u8; K_SORTED_TABLE_SIG.len()];
+            if host.memory().read(base + K_SORTED_TABLE_FIND_RVA, &mut sig)
+                && sig == K_SORTED_TABLE_SIG
+            {
+                supported = true;
+            }
+        }
+        Self {
+            supported,
+            title_base: base,
+            active_pool: None,
+            saved: [SavedStompSlot::default(); 3],
+            logged_once: false,
+            last_check_ms: 0,
+        }
+    }
+
+    pub const fn is_supported(&self) -> bool {
+        self.supported
+    }
+
+    pub const fn is_swapped(&self) -> bool {
+        self.active_pool.is_some()
+    }
+
+    /// Pure read-only binary search matching `SortedTable_FindPtrByHash` (`0x1413D7DC0`)
+    /// on `*(DAT_14abb6490 + 8)`: 16-byte entries (`+0x00: u32 hash`, `+0x08: usize ptr`).
+    fn lookup_move(&self, host: Host, hash: u32) -> Option<usize> {
+        if !self.supported {
+            return None;
+        }
+        let mem = host.memory();
+        let manager =
+            unsafe { mem.read_val::<usize>(self.title_base + K_MELEE_MOVES_MANAGER_RVA)? };
+        if manager <= 0x10000 {
+            return None;
+        }
+        let table = unsafe { mem.read_val::<usize>(manager + 8)? };
+        if table <= 0x10000 {
+            return None;
+        }
+        let count = unsafe { mem.read_val::<u16>(table + 0xA8)? } as usize;
+        if count == 0 || count > 32768 {
+            return None;
+        }
+        let entries = unsafe { mem.read_val::<usize>(table + 0xA0)? };
+        if entries <= 0x10000 {
+            return None;
+        }
+
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let key = unsafe { mem.read_val::<u32>(entries + mid * 16)? };
+            if key < hash {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= count {
+            return None;
+        }
+        let key = unsafe { mem.read_val::<u32>(entries + lo * 16)? };
+        if key != hash {
+            return None;
+        }
+        let ptr = unsafe { mem.read_val::<usize>(entries + lo * 16 + 8)? };
+        if ptr <= 0x10000 {
+            return None;
+        }
+        let stored_hash = unsafe { mem.read_val::<u32>(ptr + 0x10)? };
+        (stored_hash == hash).then_some(ptr)
+    }
+
+    pub fn sync(
+        &mut self,
+        host: Host,
+        desired: Option<GroundStrikePool>,
+        player_performing_melee: bool,
+        debug_log: bool,
+        now_ms: u32,
+    ) {
+        if !self.supported || desired == self.active_pool || player_performing_melee {
+            return;
+        }
+        if now_ms.wrapping_sub(self.last_check_ms) < 100 {
+            return;
+        }
+        self.last_check_ms = now_ms;
+
+        self.restore(host);
+        let Some(pool) = desired else {
+            return;
+        };
+
+        let mem = host.memory();
+        let strike_hashes = pool.hashes();
+        let mut slots = [SavedStompSlot::default(); 3];
+        for i in 0..3 {
+            let Some(stomp_ptr) = self.lookup_move(host, STOMP_ACTIONS[i]) else {
+                return;
+            };
+            let Some(strike_ptr) = self.lookup_move(host, strike_hashes[i]) else {
+                return;
+            };
+            let Some(stomp_kind) = (unsafe { mem.read_val::<u32>(stomp_ptr + K_MOVE_KIND_OFFSET) })
+            else {
+                return;
+            };
+            let Some(strike_kind) =
+                (unsafe { mem.read_val::<u32>(strike_ptr + K_MOVE_KIND_OFFSET) })
+            else {
+                return;
+            };
+            // If another mod (e.g. Enhanced Gore) already swapped the stomp table to strikes,
+            // leave it untouched and cooperate cleanly rather than overwriting or failing.
+            if stomp_kind != K_KIND_STOMP || strike_kind != K_KIND_STRIKE {
+                return;
+            }
+            let mut was = [0u8; K_MOVE_BODY_SIZE];
+            let mut now = [0u8; K_MOVE_BODY_SIZE];
+            if !mem.read(stomp_ptr + K_MOVE_BODY_OFFSET, &mut was)
+                || !mem.read(strike_ptr + K_MOVE_BODY_OFFSET, &mut now)
+            {
+                return;
+            }
+            slots[i] = SavedStompSlot {
+                addr: stomp_ptr,
+                was,
+                now,
+            };
+        }
+
+        for slot in &slots {
+            let _ = unsafe { mem.write(slot.addr + K_MOVE_BODY_OFFSET, &slot.now) };
+        }
+        self.saved = slots;
+        self.active_pool = Some(pool);
+
+        if !self.logged_once || debug_log {
+            self.logged_once = true;
+            host.log(
+                if debug_log {
+                    pengvin_mod::LogLevel::Debug
+                } else {
+                    pengvin_mod::LogLevel::Info
+                },
+                &format!("Ground-stab table active: {}", pool.label()),
+            );
+        }
+    }
+
+    pub fn restore(&mut self, host: Host) {
+        if self.active_pool.is_none() || !self.supported {
+            return;
+        }
+        self.active_pool = None;
+        let mem = host.memory();
+        let mut current = [0u8; K_MOVE_BODY_SIZE];
+        for slot in &mut self.saved {
+            if slot.addr > 0x10000
+                && mem.read(slot.addr + K_MOVE_BODY_OFFSET, &mut current)
+                && current == slot.now
+            {
+                let _ = unsafe { mem.write(slot.addr + K_MOVE_BODY_OFFSET, &slot.was) };
+            }
+            *slot = SavedStompSlot::default();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PedPool enumeration (1.0.2.1 build-stamp gated, zero VISE dependency)
 // ---------------------------------------------------------------------------
 
@@ -1699,6 +1975,7 @@ const K_INVALID_PED: u32 = 0x1FFFF;
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveMeleeAction {
     pub hash: u32,
+    #[allow(dead_code)]
     pub is_stomp: bool,
 }
 
@@ -1940,5 +2217,22 @@ mod tests {
             MeleeClass::HeavyBlunt
         );
         assert_eq!(MeleeClass::classify(0x1234_5678, false), MeleeClass::None);
+    }
+
+    #[test]
+    fn ground_strike_pools_and_one_hand_blunt_tools() {
+        assert_eq!(GroundStrikePool::Stabs.hashes(), &KNIFE_GROUND_STABS);
+        assert_eq!(GroundStrikePool::Chops.hashes(), &HEAVY_BLADE_GROUND_CHOPS);
+        assert_eq!(
+            GroundStrikePool::Blows.hashes(),
+            &ONE_HAND_BLUNT_GROUND_BLOWS
+        );
+        assert!(is_one_hand_blunt_tool(weapon_hash::BATON));
+        assert!(is_one_hand_blunt_tool(weapon_hash::HAMMER_CLAW));
+        assert!(is_one_hand_blunt_tool(weapon_hash::CROWBAR));
+        assert!(is_one_hand_blunt_tool(weapon_hash::WRENCH));
+        assert!(!is_one_hand_blunt_tool(weapon_hash::BAT_BASEBALL));
+        assert!(!is_one_hand_blunt_tool(weapon_hash::SHOVEL));
+        assert!(!is_one_hand_blunt_tool(weapon_hash::KNIFE));
     }
 }

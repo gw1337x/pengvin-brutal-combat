@@ -16,11 +16,11 @@ use crate::config::{
 };
 use crate::natives::{
     BONE_HEAD, BONE_L_FOOT, BONE_R_FOOT, BONE_SPINE3, BRAWLING_STYLE_BOSS, DAMAGE_PACK_BODY_ZONES,
-    DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard,
-    HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader, STOMP_ACTIONS,
-    TitleNatives, Vec3, adf, cam_shake, combat_attr, combat_float, combat_profile, grapple_posture,
-    health_state, is_head_or_neck_bone, melee_ability, melee_action_mask, melee_ring, pcf, rbf,
-    speech_event,
+    DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard, GroundStabTable,
+    GroundStrikePool, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader,
+    STOMP_ACTIONS, TitleNatives, Vec3, adf, cam_shake, combat_attr, combat_float, combat_profile,
+    grapple_posture, health_state, is_head_or_neck_bone, is_one_hand_blunt_tool, melee_ability,
+    melee_action_mask, melee_ring, pcf, rbf, speech_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -493,6 +493,7 @@ struct TrackedOpponent {
 pub struct CombatEngine {
     pool: PedPoolReader,
     env_guard: EnvMeleeGuard,
+    ground_stab_table: GroundStabTable,
     player: EntityHandle,
     player_last_hp: i32,
     player_sweat: f32,
@@ -509,7 +510,10 @@ pub struct CombatEngine {
     ground_pound: GroundPoundTracker,
     last_stomp_swap_ms: u32,
     last_grapple_assist_ms: u32,
-    stomp_cycle: usize,
+    corpse_stab_action: u32,
+    corpse_stab_start_ms: u32,
+    corpse_stab_fired: bool,
+    corpse_stab_cycle: usize,
     opponents: HashMap<EntityHandle, TrackedOpponent>,
     nearby_buf: Vec<EntityHandle>,
     last_pool_scan_ms: u32,
@@ -522,6 +526,7 @@ impl CombatEngine {
         Self {
             pool: PedPoolReader::new(host),
             env_guard: EnvMeleeGuard::new(host),
+            ground_stab_table: GroundStabTable::new(host),
             player: EntityHandle::ZERO,
             player_last_hp: 0,
             player_sweat: 0.0,
@@ -538,7 +543,10 @@ impl CombatEngine {
             ground_pound: GroundPoundTracker::default(),
             last_stomp_swap_ms: 0,
             last_grapple_assist_ms: 0,
-            stomp_cycle: 0,
+            corpse_stab_action: 0,
+            corpse_stab_start_ms: 0,
+            corpse_stab_fired: false,
+            corpse_stab_cycle: 0,
             opponents: HashMap::new(),
             nearby_buf: Vec::with_capacity(32),
             last_pool_scan_ms: 0,
@@ -549,6 +557,10 @@ impl CombatEngine {
 
     pub fn ped_pool_available(&self) -> bool {
         self.pool.is_enabled()
+    }
+
+    pub fn ground_stab_table_available(&self) -> bool {
+        self.ground_stab_table.is_supported()
     }
 
     fn next_rand_01(&mut self) -> f32 {
@@ -623,6 +635,9 @@ impl CombatEngine {
         self.player_scale.restore(n);
         self.stamina.restore(n);
         self.env_guard.restore(host);
+        self.ground_stab_table.restore(host);
+        self.corpse_stab_action = 0;
+        self.corpse_stab_fired = false;
 
         if self.ai_dmg_applied.take().is_some() {
             n.reset_ai_melee_weapon_damage_modifier();
@@ -832,9 +847,44 @@ impl CombatEngine {
         };
         self.refresh_candidates(host, n, player, player_pos, melee_target, now_ms);
 
-        // 8. Ground-stab / ground-chop swap instead of stomping when holding a blade.
-        if cfg.ground_stabs && weapon_class.is_blade() {
-            self.update_ground_stabs(
+        // 8. Engine-native ground-stab / ground-chop / 1-hand blunt ground-blow table swap
+        //    (replaces stomp CMeleeAction bodies while holding a matching weapon, with corpse
+        //    impact feedback on dead bodies and a native fallback on unsupported builds).
+        let desired_ground_pool = if cfg.ground_stabs {
+            match weapon_class {
+                MeleeClass::HeavyBlade => Some(GroundStrikePool::Chops),
+                MeleeClass::LightBlade => Some(GroundStrikePool::Stabs),
+                _ if is_one_hand_blunt_tool(weapon) => Some(GroundStrikePool::Blows),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let player_performing_melee = active_action.is_some()
+            || n.is_ped_performing_melee_action(player, melee_action_mask::ANY, 0);
+        self.ground_stab_table.sync(
+            host,
+            desired_ground_pool,
+            player_performing_melee,
+            cfg.debug_log,
+            now_ms,
+        );
+        if self.ground_stab_table.is_swapped() {
+            self.update_corpse_ground_strike(
+                host,
+                n,
+                player,
+                player_pos,
+                active_action,
+                weapon_class,
+                cfg,
+                now_ms,
+            );
+        } else if cfg.ground_stabs
+            && weapon_class.is_blade()
+            && !self.ground_stab_table.is_supported()
+        {
+            self.update_ground_stabs_fallback(
                 host,
                 n,
                 player,
@@ -845,6 +895,9 @@ impl CombatEngine {
                 cfg,
                 now_ms,
             );
+        } else {
+            self.corpse_stab_action = 0;
+            self.corpse_stab_fired = false;
         }
 
         // 9. Optional on-demand Grapple Assist (`G` / `LB + Y`) near an engaged opponent.
@@ -1113,8 +1166,126 @@ impl CombatEngine {
         );
     }
 
+    /// Applies impact feedback (hit-stop, rumble, camera shake, body damage packs, bone bleed,
+    /// and bounded static blood splats) when a swapped ground-stab/chop/blow connects with a
+    /// dead corpse (dead peds take 0 HP delta, so normal `on_melee_hit` does not fire on them).
     #[allow(clippy::too_many_arguments)]
-    fn update_ground_stabs(
+    fn update_corpse_ground_strike(
+        &mut self,
+        host: Host,
+        n: TitleNatives,
+        player: EntityHandle,
+        player_pos: Vec3,
+        active_action: Option<crate::natives::ActiveMeleeAction>,
+        weapon_class: MeleeClass,
+        cfg: Settings,
+        now_ms: u32,
+    ) {
+        let current_stomp_slot = active_action
+            .map(|a| a.hash)
+            .filter(|h| STOMP_ACTIONS.contains(h))
+            .or_else(|| {
+                STOMP_ACTIONS
+                    .iter()
+                    .copied()
+                    .find(|&h| n.is_ped_performing_melee_action(player, 0, h))
+            })
+            .unwrap_or(0);
+
+        if current_stomp_slot == 0 {
+            self.corpse_stab_action = 0;
+            self.corpse_stab_fired = false;
+            return;
+        }
+        if current_stomp_slot != self.corpse_stab_action {
+            self.corpse_stab_action = current_stomp_slot;
+            self.corpse_stab_start_ms = now_ms;
+            self.corpse_stab_fired = false;
+            return;
+        }
+        if self.corpse_stab_fired || now_ms.wrapping_sub(self.corpse_stab_start_ms) < 380 {
+            return;
+        }
+        self.corpse_stab_fired = true;
+
+        // Find the closest dead human ped at the player's feet (living downed peds take real HP
+        // damage and already trigger `on_melee_hit`, so skip them here to avoid double feedback).
+        let mut best: Option<(f32, EntityHandle, Vec3)> = None;
+        for opp in self.opponents.values() {
+            if !opp.is_human
+                || (cfg.spare_story_peds && opp.is_spared)
+                || !n.does_entity_exist(opp.handle)
+                || !n.is_entity_dead(opp.handle)
+            {
+                continue;
+            }
+            if let Some(pos) = n.get_entity_coords(opp.handle, false) {
+                let d2 = player_pos.dist_sq(pos);
+                if d2 <= 4.84 && best.is_none_or(|(bd, _, _)| d2 < bd) {
+                    best = Some((d2, opp.handle, pos));
+                }
+            }
+        }
+        let Some((_, corpse, corpse_pos)) = best else {
+            return;
+        };
+
+        let heavy = matches!(weapon_class, MeleeClass::HeavyBlade);
+        self.trigger_hitstop(n, cfg, now_ms, if heavy { 1.05 } else { 0.85 });
+        if cfg.controller_rumble {
+            n.set_control_shake(if heavy { 110 } else { 75 }, if heavy { 200 } else { 165 });
+        }
+        if cfg.camera_impact_shake {
+            n.shake_gameplay_cam(cam_shake::HAND_SHAKE, if heavy { 0.26 } else { 0.18 });
+        }
+        if cfg.facial_injuries {
+            let zone_idx = self.corpse_stab_cycle % DAMAGE_PACK_BODY_ZONES.len();
+            self.corpse_stab_cycle = self.corpse_stab_cycle.wrapping_add(1);
+            let mult = (0.75 * cfg.blood_intensity).clamp(0.35, 1.5);
+            n.apply_ped_damage_pack(corpse, DAMAGE_PACK_BODY_ZONES[zone_idx], 0.0, mult);
+        }
+        if cfg.bone_bleeding
+            && weapon_class.is_blade()
+            && let Some(opp) = self.opponents.get_mut(&corpse)
+        {
+            let next_bleed = (opp.bleed_intensity + 0.20 * cfg.blood_intensity).min(1.0);
+            if opp.bleed_intensity <= 0.0 {
+                n.set_bleeding_wound_effect(
+                    corpse,
+                    if heavy { 3 } else { 2 },
+                    BONE_SPINE3,
+                    Vec3::new(0.0, 0.05, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    next_bleed,
+                );
+            } else {
+                n.update_bleeding_wound_effect(corpse, next_bleed);
+            }
+            opp.bleed_intensity = next_bleed;
+        }
+        if cfg.ground_blood_splats
+            && let Some(opp) = self.opponents.get_mut(&corpse)
+            && now_ms.wrapping_sub(opp.last_splat_ms) >= 650
+        {
+            opp.last_splat_ms = now_ms;
+            let h_above = n.get_entity_height_above_ground(corpse).clamp(0.0, 2.5);
+            let pos = Vec3::new(corpse_pos.x, corpse_pos.y, corpse_pos.z - h_above);
+            n.add_static_blood_splat(pos, (0.30 * cfg.blood_intensity).clamp(0.15, 0.55));
+        }
+        if cfg.debug_log {
+            host.log(
+                LogLevel::Debug,
+                &format!(
+                    "Corpse ground-strike ({weapon_class:?}, slot=0x{current_stomp_slot:08X})"
+                ),
+            );
+        }
+    }
+
+    /// Non-1.0.2.1 native fallback: index-matches `STOMP_ACTIONS[i]` to the corresponding
+    /// ground-stab/chop hash via `TASK_PUT_PED_DIRECTLY_INTO_MELEE`.
+    #[allow(clippy::too_many_arguments)]
+    fn update_ground_stabs_fallback(
         &mut self,
         host: Host,
         n: TitleNatives,
@@ -1126,7 +1297,7 @@ impl CombatEngine {
         cfg: Settings,
         now_ms: u32,
     ) {
-        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 250 {
+        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 400 {
             return;
         }
         let already_ground_stab = active_action.is_some_and(|a| {
@@ -1135,13 +1306,16 @@ impl CombatEngine {
         if already_ground_stab {
             return;
         }
-        let performing_stomp = active_action.is_some_and(|a| a.is_stomp)
-            || STOMP_ACTIONS
-                .iter()
-                .any(|&h| n.is_ped_performing_melee_action(player, 0, h));
-        if !performing_stomp {
+        let stomp_idx = active_action
+            .and_then(|a| STOMP_ACTIONS.iter().position(|&h| h == a.hash))
+            .or_else(|| {
+                STOMP_ACTIONS
+                    .iter()
+                    .position(|&h| n.is_ped_performing_melee_action(player, 0, h))
+            });
+        let Some(idx) = stomp_idx else {
             return;
-        }
+        };
 
         let mut target = EntityHandle::ZERO;
         if melee_target.is_valid()
@@ -1184,17 +1358,16 @@ impl CombatEngine {
             MeleeClass::HeavyBlade => &HEAVY_BLADE_GROUND_CHOPS,
             _ => &KNIFE_GROUND_STABS,
         };
-        let action = pool[self.stomp_cycle % pool.len()];
-        self.stomp_cycle = self.stomp_cycle.wrapping_add(1);
+        let action = pool[idx];
         self.last_stomp_swap_ms = now_ms;
 
         let ok = n.task_put_ped_directly_into_melee(player, target, action);
         if cfg.debug_log {
-            let orig_hash = active_action.map_or(0, |a| a.hash);
+            let orig_hash = STOMP_ACTIONS[idx];
             host.log(
                 LogLevel::Debug,
                 &format!(
-                    "Ground-stab swap ({weapon_class:?}, stomp=0x{orig_hash:08X}) -> action 0x{action:08X} ok={ok}"
+                    "Ground-stab fallback ({weapon_class:?}, stomp=0x{orig_hash:08X}) -> action 0x{action:08X} ok={ok}"
                 ),
             );
         }
@@ -1455,13 +1628,22 @@ impl CombatEngine {
                 .clear_all(|f| n.clear_melee_action_disable_flag(victim, f));
 
             if protect {
-                // Keep the knocked-out victim in the unconscious non-lethal band (`18..24 HP`,
-                // strictly below `KnockedOutHealthToRecover = 30.0` so they stay knocked out and
-                // never wake up, yet above `0` so post-KO punches don't prematurely kill them).
+                // For unarmed post-KO ground-and-pound, keep HP in the unconscious non-lethal band
+                // (`18..24 HP`, strictly below `KnockedOutHealthToRecover = 30.0` so they never
+                // wake up, yet above `0` so post-KO punches don't kill). For lethal blade mounts
+                // on a non-KO'd target, keep a slightly higher safety cushion (`35..45 HP`) so a
+                // heavy mounted strike can't drop straight to 0 in a single frame.
+                let victim_ko = n.was_ped_knocked_out(victim)
+                    || n.get_ped_health_state(victim) == health_state::KNOCKED_OUT;
+                let (min_hp, top_hp) = if weapon_class.is_blade() && !victim_ko {
+                    (35, 45)
+                } else {
+                    (18, 24)
+                };
                 let hp = n.get_entity_health(victim);
-                if hp > 0 && hp < 18 && !n.is_entity_dead(victim) {
-                    n.set_entity_health(victim, 24);
-                    opp.last_hp = 24;
+                if hp > 0 && hp < min_hp && !n.is_entity_dead(victim) {
+                    n.set_entity_health(victim, top_hp);
+                    opp.last_hp = top_hp;
                 }
             } else if !self.ground_pound.finish_hp_applied {
                 // Extended hit count reached (or release requested): drop HP low so the next
@@ -2300,18 +2482,24 @@ impl CombatEngine {
             }
         }
 
-        // 5. Post-KO continuing ground-and-pound: never set `ADF_GRAPPLE_RELEASE` (bit 34) on the
-        //    player so the title's own release button always exits the mount cleanly.
-        if self
-            .ground_pound
-            .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms)
-            && self.ground_pound.should_hold_release_flag(
+        // 5. Post-KO continuing ground-and-pound & mounted blade stabs: never set
+        //    `ADF_GRAPPLE_RELEASE` (bit 34) on the player so the title's own release button
+        //    always exits the mount cleanly. Suppress fatal execution finishers during active
+        //    mounted blade protection so heavy mounted strikes don't kill prematurely.
+        let gp_protect =
+            self.ground_pound
+                .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms);
+        if gp_protect {
+            if weapon_class.is_blade() {
+                desired.push(adf::EXECUTION_KILL);
+            }
+            if self.ground_pound.should_hold_release_flag(
                 cfg.ground_pound_mode,
                 cfg.ground_pound_hits,
                 now_ms,
-            )
-        {
-            desired.push(adf::GRAPPLE_RELEASE);
+            ) {
+                desired.push(adf::GRAPPLE_RELEASE);
+            }
         }
 
         self.player_flags.sync_desired(
