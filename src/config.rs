@@ -376,7 +376,7 @@ impl Default for Settings {
             dishevel_hair: true,
             fight_sweat: true,
 
-            rocked_stagger: true,
+            rocked_stagger: false,
             euphoria_stumbles: false,
             execution_windows: false,
             heavy_hit_disarm: false,
@@ -966,7 +966,7 @@ mod tests {
             knock_off_props: false,
             dishevel_hair: false,
             fight_sweat: false,
-            rocked_stagger: false,
+            rocked_stagger: true,
             euphoria_stumbles: true,
             execution_windows: true,
             heavy_hit_disarm: true,

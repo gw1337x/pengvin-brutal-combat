@@ -321,11 +321,14 @@ impl GroundPoundTracker {
 
     pub fn should_hold_release_flag(
         &self,
-        mode: GroundPoundMode,
-        max_hits: i32,
-        now_ms: u32,
+        _mode: GroundPoundMode,
+        _max_hits: i32,
+        _now_ms: u32,
     ) -> bool {
-        self.should_protect(mode, max_hits, now_ms)
+        // Never set `ADF_GRAPPLE_RELEASE` (bit 34) on the player — Task 0x84 uses bit 34 to
+        // suppress the player's own release/get-off input (`0x4be9d41a`), trapping the player
+        // in the mount until idle timeout.
+        false
     }
 
     pub fn reset(&mut self) {
@@ -466,7 +469,6 @@ struct TrackedOpponent {
     last_splat_ms: u32,
     last_stumble_ms: u32,
     rocked_until_ms: u32,
-    drunk_applied: bool,
     bleed_intensity: f32,
     sweat: f32,
     props_knocked: bool,
@@ -507,6 +509,7 @@ pub struct CombatEngine {
     ground_pound: GroundPoundTracker,
     last_stomp_swap_ms: u32,
     last_grapple_assist_ms: u32,
+    last_limb_break_ms: u32,
     stomp_cycle: usize,
     opponents: HashMap<EntityHandle, TrackedOpponent>,
     nearby_buf: Vec<EntityHandle>,
@@ -536,6 +539,7 @@ impl CombatEngine {
             ground_pound: GroundPoundTracker::default(),
             last_stomp_swap_ms: 0,
             last_grapple_assist_ms: 0,
+            last_limb_break_ms: 0,
             stomp_cycle: 0,
             opponents: HashMap::new(),
             nearby_buf: Vec::with_capacity(32),
@@ -715,10 +719,6 @@ impl CombatEngine {
             Self::reset_attack_cadence(n, h);
             opp.cadence_applied = AiAttackCadence::Vanilla;
         }
-        if opp.drunk_applied {
-            n.reset_ped_drunkness(h);
-            opp.drunk_applied = false;
-        }
         if opp.groggy_applied {
             n.fake_set_ped_loco_injured(h, false, 0.0);
             opp.groggy_applied = false;
@@ -821,7 +821,14 @@ impl CombatEngine {
         let melee_target = n.get_melee_target_for_ped(player);
         let is_grappling = n.get_ped_is_grappling(player);
         let active_action = self.pool.active_melee_action(host, player);
-        let in_limb_break = active_action.is_some_and(|a| a.is_limb_break);
+        let active_limb_break = active_action.is_some_and(|a| a.is_limb_break)
+            || n.is_ped_performing_melee_action(player, melee_action_mask::TAKEDOWN, 0);
+        if active_limb_break {
+            self.last_limb_break_ms = now_ms;
+        }
+        let in_limb_break = active_limb_break
+            || (self.last_limb_break_ms != 0
+                && now_ms.wrapping_sub(self.last_limb_break_ms) <= 1500);
 
         // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
         self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
@@ -1097,7 +1104,6 @@ impl CombatEngine {
                 last_splat_ms: 0,
                 last_stumble_ms: 0,
                 rocked_until_ms: 0,
-                drunk_applied: false,
                 bleed_intensity: 0.0,
                 sweat: 0.0,
                 props_knocked: false,
@@ -1389,8 +1395,13 @@ impl CombatEngine {
         // Distinguish true mounted ground-and-pound (victim lying flat on the ground) from standing
         // clinches (e.g., bent-over knee-to-face) using verified 1.0.2.1 skeleton world positions:
         // head-to-foot vertical delta is <0.55m when lying down vs ~1.05..1.65m when standing.
-        // Once latched for this victim, stay latched for the entire mount so mid-punch posture
-        // bobbing can never drop protection and accidentally kill the victim.
+        //
+        // Phase 1 (victim still conscious): leave vanilla behavior alone so the awake NPC can
+        // naturally counter/kick you off if you hesitate AND your punches knock them out cleanly.
+        // Phase 2 (victim knocked out on the floor, still mounted — the post-KO punches that
+        // kill): engage continuing ground-and-pound, keeping HP in the unconscious non-lethal band
+        // (18..24 HP, below `KnockedOutHealthToRecover = 30.0`) while leaving the player's own
+        // release button (`ADF_GRAPPLE_RELEASE`) completely unblocked so you can exit anytime.
         let already_latched = self.ground_pound.active && self.ground_pound.victim == victim;
         if !already_latched {
             let victim_lying_flat = n
@@ -1403,13 +1414,15 @@ impl CombatEngine {
             let is_mounted = posture == grapple_posture::GS_MOUNTED || victim_lying_flat;
             if !is_mounted && !cfg.ground_pound_include_clinches {
                 if self.ground_pound.active {
-                    let prev = self.ground_pound.victim;
                     self.ground_pound.reset();
-                    if let Some(opp) = self.opponents.get_mut(&prev) {
-                        opp.flags
-                            .clear_all(|f| n.clear_melee_action_disable_flag(prev, f));
-                    }
                 }
+                return;
+            }
+            // Wait until the mounted victim is actually knocked out before engaging post-KO
+            // continuing ground-and-pound (unless extending standing clinches explicitly).
+            let victim_ko = n.was_ped_knocked_out(victim)
+                || n.get_ped_health_state(victim) == health_state::KNOCKED_OUT;
+            if is_mounted && !victim_ko {
                 return;
             }
             let pre_hp = n.get_entity_health(victim);
@@ -1425,7 +1438,7 @@ impl CombatEngine {
             host.log(
                 LogLevel::Debug,
                 &format!(
-                    "Grapple active: state={grapple_state} posture={} (0x{posture:08X}) hits={}",
+                    "Post-KO ground-and-pound active: state={grapple_state} posture={} (0x{posture:08X}) hits={}",
                     grapple_posture::name(posture),
                     self.ground_pound.hits_landed
                 ),
@@ -1441,40 +1454,28 @@ impl CombatEngine {
                 .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms);
 
         if let Some(opp) = self.opponents.get_mut(&victim) {
-            let desired_victim_flags: &[u32] = if protect {
-                &[
-                    adf::GRAPPLE_BREAKOUT,
-                    adf::GRAPPLE_ESCAPE,
-                    adf::GRAPPLE_REVERSAL,
-                ]
-            } else {
-                &[]
-            };
-            opp.flags.sync_desired(
-                desired_victim_flags,
-                |f| n.set_melee_action_disable_flag(victim, f),
-                |f| n.clear_melee_action_disable_flag(victim, f),
-            );
+            // Never block victim breakouts during Phase 1 (awake); in Phase 2 the victim is
+            // already knocked out, so no breakout disable flags are needed either.
+            opp.flags
+                .clear_all(|f| n.clear_melee_action_disable_flag(victim, f));
 
             if protect {
-                // Top up victim back to max HP whenever they dip below 75% so no mounted strike
-                // can ever accidentally kill them, while leaving enough headroom below max_hp for
-                // every punch to register a normal HP drop (hit-stop, rumble, facial bruising).
+                // Keep the knocked-out victim in the unconscious non-lethal band (`18..24 HP`,
+                // strictly below `KnockedOutHealthToRecover = 30.0` so they stay knocked out and
+                // never wake up, yet above `0` so post-KO punches don't prematurely kill them).
                 let hp = n.get_entity_health(victim);
-                let refill_at = (opp.max_hp * 75 / 100).max(75).min(opp.max_hp);
-                if hp > 0 && hp < refill_at && !n.is_entity_dead(victim) {
-                    n.set_entity_health(victim, opp.max_hp);
-                    opp.last_hp = opp.max_hp;
+                if hp > 0 && hp < 18 && !n.is_entity_dead(victim) {
+                    n.set_entity_health(victim, 24);
+                    opp.last_hp = 24;
                 }
             } else if !self.ground_pound.finish_hp_applied {
-                // Once Extended hits are reached or Infinite release is pressed, bring HP down so
-                // the finishing strike cleanly knocks out the victim.
+                // Extended hit count reached (or release requested): drop HP low so the next
+                // punch cleanly kills/finishes if the player keeps swinging.
                 self.ground_pound.finish_hp_applied = true;
                 let hp = n.get_entity_health(victim);
-                let finish_hp = self.ground_pound.pre_mount_hp.clamp(15, 25);
-                if hp > finish_hp && !n.is_entity_dead(victim) {
-                    n.set_entity_health(victim, finish_hp);
-                    opp.last_hp = finish_hp;
+                if hp > 10 && !n.is_entity_dead(victim) {
+                    n.set_entity_health(victim, 10);
+                    opp.last_hp = 10;
                 }
             }
         }
@@ -1609,7 +1610,6 @@ impl CombatEngine {
                     if is_rocked {
                         desired_pcf.push((pcf::DISABLE_MELEE_BLOCKING, true));
                         desired_pcf.push((pcf::DISABLE_EVASIVE_STEP, true));
-                        desired_pcf.push((pcf::ACTIVATE_RAGDOLL_FROM_MINOR_PLAYER_CONTACT, true));
                         desired_pcf.push((pcf::DISABLE_STAMINA_REGEN, true));
                     }
                     if cfg.crowd_brawl_aggression && opp.crowd_saved.is_some() {
@@ -1626,12 +1626,6 @@ impl CombatEngine {
                     |flag| n.get_ped_config_flag(h, flag),
                     |flag, val| n.set_ped_config_flag(h, flag, val),
                 );
-
-                // Clear drunkness if rocked stagger was turned off or opponent died.
-                if opp.drunk_applied && (dead || !cfg.rocked_stagger) {
-                    n.reset_ped_drunkness(h);
-                    opp.drunk_applied = false;
-                }
 
                 // Execution vulnerability window on rocked / critically low-HP opponents.
                 let want_exec_vuln = cfg.execution_windows
@@ -1851,8 +1845,9 @@ impl CombatEngine {
             n.add_ped_hair_messiness(victim, delta, 0.30);
         }
 
-        // Rocked / Concussed Euphoria stagger + Guard-Break window after stacked head strikes or
-        // heavy low-HP damage (skip during/after arm breaks or writhe so we don't disrupt writhe).
+        // Opt-in Rocked Guard-Break window after stacked head strikes or heavy low-HP damage
+        // (cleanly drops guard/sidestep/stamina regen without drunkness or ragdoll-contact flags,
+        // avoiding mid-fight slaps, premature writhe, or physics float glitches).
         let low_hp = cur_hp > 0 && (cur_hp as f32) <= (max_hp as f32) * 0.40;
         let can_affect_ai =
             !dead && !limb_broken && !writhing_or_incap && !(cfg.spare_story_peds && is_spared);
@@ -1862,13 +1857,7 @@ impl CombatEngine {
             && (head_hits >= 3 || (heavy_weapon && head_hit) || (low_hp && hits_taken >= 4))
             && let Some(opp) = self.opponents.get_mut(&victim)
         {
-            let newly_rocked =
-                opp.rocked_until_ms == 0 || now_ms.wrapping_sub(opp.rocked_until_ms) < 0x8000_0000;
             opp.rocked_until_ms = now_ms.wrapping_add(4500);
-            if newly_rocked {
-                n.add_ped_drunkness(victim, 0.42, 5.0);
-                opp.drunk_applied = true;
-            }
         }
 
         // Optional Euphoria active-balance stumble on heavy blows to rocked/low-HP opponents.
@@ -2328,21 +2317,18 @@ impl CombatEngine {
             }
         }
 
-        // 5. Continuing ground-and-pound flags on player.
+        // 5. Post-KO continuing ground-and-pound: never set `ADF_GRAPPLE_RELEASE` (bit 34) on the
+        //    player so the title's own release button always exits the mount cleanly.
         if self
             .ground_pound
             .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms)
-        {
-            desired.push(adf::KNOCKOUT);
-            desired.push(adf::KNOCKOUT_MELEE);
-            desired.push(adf::KNOCKOUT_GRAPPLE);
-            if self.ground_pound.should_hold_release_flag(
+            && self.ground_pound.should_hold_release_flag(
                 cfg.ground_pound_mode,
                 cfg.ground_pound_hits,
                 now_ms,
-            ) {
-                desired.push(adf::GRAPPLE_RELEASE);
-            }
+            )
+        {
+            desired.push(adf::GRAPPLE_RELEASE);
         }
 
         self.player_flags.sync_desired(
@@ -2527,16 +2513,18 @@ mod tests {
 
         assert!(!gp.should_protect(GroundPoundMode::Off, 5, 1100));
 
+        // Extended mode protects up to cap, never blocks player's own release flag.
         assert!(gp.should_protect(GroundPoundMode::Extended, 2, 1100));
-        assert!(gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1100));
+        assert!(!gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1100));
         gp.on_hit(1200);
         assert!(gp.should_protect(GroundPoundMode::Extended, 2, 1250));
         gp.on_hit(1400);
         assert!(!gp.should_protect(GroundPoundMode::Extended, 2, 1450));
         assert!(!gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1450));
 
+        // Infinite mode ignores hit cap, never blocks player release, respects cancel & 6s watchdog.
         assert!(gp.should_protect(GroundPoundMode::Infinite, 2, 3000));
-        assert!(gp.should_hold_release_flag(GroundPoundMode::Infinite, 2, 3000));
+        assert!(!gp.should_hold_release_flag(GroundPoundMode::Infinite, 2, 3000));
         assert!(!gp.should_protect(GroundPoundMode::Infinite, 2, 8000));
         gp.on_hit(8100);
         assert!(gp.should_protect(GroundPoundMode::Infinite, 2, 8200));

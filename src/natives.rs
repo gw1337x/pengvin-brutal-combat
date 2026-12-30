@@ -617,8 +617,6 @@ mod hash {
     pub const REQUEST_RAGDOLL_FOR_PED: u64 = 0x54B6_2956_7F80_CD9A;
     pub const CLEAR_RAGDOLL_BLOCKING_FLAGS: u64 = 0x302F_F5B4_2792_EFE0;
     pub const SET_PED_SUPPRESS_LOW_LOD_RAGDOLL: u64 = 0x295D_D864_69A6_A4C9;
-    pub const ADD_PED_DRUNKNESS: u64 = 0xD7FE_AF17_C2AF_D118;
-    pub const RESET_PED_DRUNKNESS: u64 = 0x11F9_F41C_1A1C_8E20;
     pub const BLOCK_PED_GETUP_FOR_TIME: u64 = 0xC308_5EDD_7CED_87A3;
     pub const IS_RAGDOLL_TIMER_ACTIVE_FOR_PED: u64 = 0x65E4_3BCA_5614_451F;
     pub const SET_PED_KNOCKOUT_THRESHOLD: u64 = 0xEBAC_1F71_D1A4_A2E0;
@@ -1447,28 +1445,6 @@ impl TitleNatives {
             hash::SET_PED_SUPPRESS_LOW_LOD_RAGDOLL,
             &[ped.lo, ped.hi, u64::from(suppress)],
         );
-    }
-
-    pub fn add_ped_drunkness(&self, ped: EntityHandle, amount: f32, duration_sec: f32) {
-        if !ped.is_valid() {
-            return;
-        }
-        self.call_void(
-            hash::ADD_PED_DRUNKNESS,
-            &[
-                ped.lo,
-                ped.hi,
-                u64::from(amount.clamp(0.0, 1.0).to_bits()),
-                u64::from(duration_sec.clamp(0.5, 20.0).to_bits()),
-            ],
-        );
-    }
-
-    pub fn reset_ped_drunkness(&self, ped: EntityHandle) {
-        if !ped.is_valid() {
-            return;
-        }
-        self.call_void(hash::RESET_PED_DRUNKNESS, &[ped.lo, ped.hi]);
     }
 
     pub fn block_ped_getup_for_time(&self, ped: EntityHandle, ms: i32) {

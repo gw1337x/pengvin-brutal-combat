@@ -637,11 +637,11 @@ impl NativeMod for BrutalCombatMod {
                 0,
             ),
 
-            // Euphoria Physics, Rocked Guard-Break & Disarms
+            // Guard-Break, Euphoria Stumbles & Disarms
             rocked_stagger: cfg.register_bool(
                 "rocked_stagger",
-                "Rocked Stagger & Guard-Break",
-                "Stacked head hits rock opponents with decaying Euphoria sway while opening their guard and stopping sidesteps.",
+                "Rocked Guard-Break",
+                "Stacked head hits temporarily drop an opponent's melee guard, sidestep, and stamina regen (off by default).",
                 d.rocked_stagger,
                 None,
                 0,
