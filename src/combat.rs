@@ -12,9 +12,9 @@ use pengvin_mod::{Host, LogLevel};
 use crate::config::{BrawlerAiTier, CombatStyleMode, GroundPoundMode, Settings};
 use crate::natives::{
     BONE_HEAD, BONE_SPINE3, DAMAGE_PACK_BODY_ZONES, DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE,
-    EntityHandle, FineTime, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass,
-    PedPoolReader, STOMP_ACTIONS, TitleNatives, Vec3, adf, combat_attr, combat_float,
-    combat_profile, health_state, melee_action_mask,
+    EntityHandle, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader,
+    STOMP_ACTIONS, TitleNatives, Vec3, adf, combat_attr, combat_float, combat_profile,
+    health_state, melee_action_mask,
 };
 
 // ---------------------------------------------------------------------------
@@ -74,6 +74,7 @@ impl ComboTracker {
 #[derive(Clone, Debug, Default)]
 pub struct HitStopState {
     pub active: bool,
+    pub releasing: bool,
     pub has_triggered: bool,
     pub end_ms: u32,
     pub cooldown_until_ms: u32,
@@ -101,20 +102,21 @@ impl HitStopState {
         current_script_scale: f32,
         weight: f32,
     ) -> f32 {
-        let dur_ms = ((cfg.hitstop_duration_ms as f32) * weight.clamp(0.6, 1.5)).round() as u32;
-        let dur_ms = dur_ms.clamp(15, 250);
-        let scale = cfg.hitstop_time_scale.clamp(0.05, 0.85);
+        let dur_ms = ((cfg.hitstop_duration_ms as f32) * weight.clamp(0.6, 1.35)).round() as u32;
+        let dur_ms = dur_ms.clamp(15, 180);
+        let scale = cfg.hitstop_time_scale.clamp(0.15, 0.85);
         self.active = true;
+        self.releasing = false;
         self.has_triggered = true;
         self.end_ms = now_ms.wrapping_add(dur_ms);
-        self.cooldown_until_ms = now_ms.wrapping_add(cfg.hitstop_cooldown_ms.max(50) as u32);
+        self.cooldown_until_ms = now_ms.wrapping_add(cfg.hitstop_cooldown_ms.max(80) as u32);
         self.applied_scale = scale;
         self.saved_script_scale = current_script_scale;
         scale
     }
 
-    /// Returns `Some(restore_scale)` if hit-stop finished normally, or `None` if still running or
-    /// yielded to an external owner. Sets `yielded = true` when external code changed time scale.
+    /// Eases smoothly back to `saved_script_scale` (one midpoint step before full restore) so
+    /// temporal upscalers and frame pacing never flicker on sudden time-scale snaps.
     pub fn poll(&mut self, now_ms: u32, current_script_scale: f32) -> HitStopPoll {
         if !self.active {
             return HitStopPoll::Idle;
@@ -122,11 +124,20 @@ impl HitStopState {
         if (current_script_scale - self.applied_scale).abs() > 0.04 {
             // Another mod or title script took ownership of time scale; release without clobbering.
             self.active = false;
+            self.releasing = false;
             return HitStopPoll::YieldedExternally;
         }
         if now_ms.wrapping_sub(self.end_ms) < 0x8000_0000 {
+            if !self.releasing && (self.saved_script_scale - self.applied_scale).abs() > 0.25 {
+                let mid = (self.applied_scale + self.saved_script_scale) * 0.5;
+                self.releasing = true;
+                self.applied_scale = mid;
+                self.end_ms = now_ms.wrapping_add(16);
+                return HitStopPoll::Step(mid);
+            }
             let restore = self.saved_script_scale;
             self.active = false;
+            self.releasing = false;
             return HitStopPoll::Restore(restore);
         }
         HitStopPoll::Active
@@ -137,6 +148,7 @@ impl HitStopState {
 pub enum HitStopPoll {
     Idle,
     Active,
+    Step(f32),
     Restore(f32),
     YieldedExternally,
 }
@@ -221,20 +233,23 @@ impl GroundPoundTracker {
         if !self.active || self.release_requested {
             return false;
         }
+        if now_ms.wrapping_sub(self.last_activity_ms) >= INFINITE_GP_IDLE_TIMEOUT_MS {
+            return false;
+        }
         match mode {
             GroundPoundMode::Off => false,
             GroundPoundMode::Extended => self.hits_landed < max_hits,
-            GroundPoundMode::Infinite => {
-                now_ms.wrapping_sub(self.last_activity_ms) < INFINITE_GP_IDLE_TIMEOUT_MS
-            }
+            GroundPoundMode::Infinite => true,
         }
     }
 
-    pub fn should_hold_release_flag(&self, mode: GroundPoundMode, now_ms: u32) -> bool {
-        self.active
-            && mode == GroundPoundMode::Infinite
-            && !self.release_requested
-            && now_ms.wrapping_sub(self.last_activity_ms) < INFINITE_GP_IDLE_TIMEOUT_MS
+    pub fn should_hold_release_flag(
+        &self,
+        mode: GroundPoundMode,
+        max_hits: i32,
+        now_ms: u32,
+    ) -> bool {
+        self.should_protect(mode, max_hits, now_ms)
     }
 
     pub fn reset(&mut self) {
@@ -382,6 +397,7 @@ struct TrackedOpponent {
     wakeups_configured: i32,
     ai_tier_applied: BrawlerAiTier,
     fair_saved: Option<SavedCombatTuning>,
+    grapple_saved: Option<Vec<(u32, bool)>>,
     flags: FlagOwnership,
 }
 
@@ -391,7 +407,6 @@ struct TrackedOpponent {
 
 pub struct CombatEngine {
     pool: PedPoolReader,
-    fine_time: FineTime,
     player: EntityHandle,
     player_last_hp: i32,
     player_sweat: f32,
@@ -416,7 +431,6 @@ impl CombatEngine {
     pub fn new(host: Host) -> Self {
         Self {
             pool: PedPoolReader::new(host),
-            fine_time: FineTime::new(host),
             player: EntityHandle::ZERO,
             player_last_hp: 0,
             player_sweat: 0.0,
@@ -440,10 +454,6 @@ impl CombatEngine {
 
     pub fn ped_pool_available(&self) -> bool {
         self.pool.is_enabled()
-    }
-
-    pub fn fine_time_ready(&self) -> bool {
-        self.fine_time.is_ready()
     }
 
     fn next_rand_01(&mut self) -> f32 {
@@ -513,7 +523,7 @@ impl CombatEngine {
     /// protagonist swap, and shutdown).
     pub fn restore_all(&mut self, host: Host) {
         let n = TitleNatives::new(host.natives());
-        self.restore_hitstop(host, n);
+        self.restore_hitstop(n);
         self.player_scale.restore(n);
         self.stamina.restore(n);
         if self.ai_dmg_applied.take().is_some() {
@@ -538,10 +548,9 @@ impl CombatEngine {
 
     pub fn shutdown(&mut self, host: Host) {
         self.restore_all(host);
-        self.fine_time.remove(host);
     }
 
-    fn restore_hitstop(&mut self, host: Host, n: TitleNatives) {
+    fn restore_hitstop(&mut self, n: TitleNatives) {
         if self.hitstop.active {
             if let Some(cur) = n.get_script_time_scale()
                 && (cur - self.hitstop.applied_scale).abs() <= 0.04
@@ -549,8 +558,8 @@ impl CombatEngine {
                 n.set_time_scale(self.hitstop.saved_script_scale);
             }
             self.hitstop.active = false;
+            self.hitstop.releasing = false;
         }
-        self.fine_time.set(host, false);
     }
 
     fn restore_opponent(n: TitleNatives, opp: &mut TrackedOpponent) {
@@ -567,6 +576,11 @@ impl CombatEngine {
             }
             for (idx, val) in saved.floats {
                 n.set_combat_float(h, idx, val);
+            }
+        }
+        if let Some(saved) = opp.grapple_saved.take() {
+            for (attr, val) in saved {
+                n.set_ped_combat_attribute(h, attr, val);
             }
         }
         if opp.groggy_applied {
@@ -624,7 +638,7 @@ impl CombatEngine {
         let now_ms = n.get_unscaled_timer_ms();
 
         // 1. Poll active hit-stop pulse first so timing stays crisp.
-        self.poll_hitstop(host, n, now_ms);
+        self.poll_hitstop(n, now_ms);
 
         // 2. Skip combat intervention while driving/riding a vehicle (restoring melee scale).
         if n.is_ped_in_any_vehicle(player) {
@@ -706,37 +720,25 @@ impl CombatEngine {
         }
     }
 
-    fn poll_hitstop(&mut self, host: Host, n: TitleNatives, now_ms: u32) {
+    fn poll_hitstop(&mut self, n: TitleNatives, now_ms: u32) {
         if !self.hitstop.active {
             return;
         }
         let cur = n.get_script_time_scale().unwrap_or(1.0);
         match self.hitstop.poll(now_ms, cur) {
-            HitStopPoll::Idle | HitStopPoll::Active => {}
-            HitStopPoll::YieldedExternally => {
-                self.fine_time.set(host, false);
-            }
-            HitStopPoll::Restore(scale) => {
+            HitStopPoll::Idle | HitStopPoll::Active | HitStopPoll::YieldedExternally => {}
+            HitStopPoll::Step(scale) | HitStopPoll::Restore(scale) => {
                 n.set_time_scale(scale);
-                self.fine_time.set(host, false);
             }
         }
     }
 
-    fn trigger_hitstop(
-        &mut self,
-        host: Host,
-        n: TitleNatives,
-        cfg: Settings,
-        now_ms: u32,
-        weight: f32,
-    ) {
+    fn trigger_hitstop(&mut self, n: TitleNatives, cfg: Settings, now_ms: u32, weight: f32) {
         let cur = n.get_script_time_scale().unwrap_or(1.0);
         if !self.hitstop.can_trigger(now_ms, cfg, cur) {
             return;
         }
         let scale = self.hitstop.start(now_ms, cfg, cur, weight);
-        self.fine_time.set(host, true);
         n.set_time_scale(scale);
     }
 
@@ -849,6 +851,7 @@ impl CombatEngine {
                 wakeups_configured: 0,
                 ai_tier_applied: BrawlerAiTier::Vanilla,
                 fair_saved: None,
+                grapple_saved: None,
                 flags: FlagOwnership::default(),
             },
         );
@@ -972,14 +975,19 @@ impl CombatEngine {
         }
 
         // Find who the player is currently grappling.
-        let mut victim = EntityHandle::ZERO;
-        if melee_target.is_valid() && n.get_ped_grappler(melee_target) == player {
-            victim = melee_target;
-        } else {
-            for &h in self.opponents.keys() {
-                if n.get_ped_grappler(h) == player {
-                    victim = h;
-                    break;
+        // Verified in c_211b7b0.c:39262: `GET_PED_GRAPPLER(player)` reads Task 0x84 +0x838
+        // directly and returns the victim handle immediately, even if `melee_target` cleared.
+        let mut victim = n.get_ped_grappler(player);
+        if !victim.is_valid() || victim == player || !n.does_entity_exist(victim) {
+            victim = EntityHandle::ZERO;
+            if melee_target.is_valid() && n.get_ped_grappler(melee_target) == player {
+                victim = melee_target;
+            } else {
+                for &h in self.opponents.keys() {
+                    if n.get_ped_grappler(h) == player {
+                        victim = h;
+                        break;
+                    }
                 }
             }
         }
@@ -1044,11 +1052,11 @@ impl CombatEngine {
                 |f| n.clear_melee_action_disable_flag(victim, f),
             );
 
-            // Keep the victim just above the KO/death threshold while protection is active so
-            // Task 0x84 does not terminate early on death/KO.
+            // Keep the victim well above the KO/death threshold while protection is active so
+            // Task 0x84 does not terminate early on death/KO before the configured hit count.
             if protect {
                 let hp = n.get_entity_health(victim);
-                let floor = (opp.max_hp / 5).max(35);
+                let floor = (opp.max_hp * 45 / 100).max(55).min(opp.max_hp);
                 if hp > 0 && hp < floor && !n.is_entity_dead(victim) {
                     n.set_entity_health(victim, floor);
                     opp.last_hp = floor;
@@ -1216,6 +1224,31 @@ impl CombatEngine {
             return;
         };
 
+        // Early-hit HP floor: prevent 1-2 hit KOs on the first `min_hits_before_ko` strikes
+        // WITHOUT blocking normal melee combo branches (which avoids any fighting pause).
+        let weapon_guarded = match weapon_class {
+            MeleeClass::Unarmed | MeleeClass::Knuckles => true,
+            MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
+            MeleeClass::LightBlade | MeleeClass::HeavyBlade => {
+                cfg.scale_blade_weapons || cfg.prolonged_blade_fights
+            }
+            MeleeClass::None => false,
+        };
+        if cfg.scaling_enabled
+            && cfg.min_hits_before_ko > 0
+            && weapon_guarded
+            && !(cfg.spare_story_peds && is_spared)
+            && is_human
+            && !dead
+            && cur_hp > 0
+            && (hits_taken as i32) < cfg.min_hits_before_ko
+        {
+            let early_floor = (max_hp * 50 / 100).max(55).min(max_hp);
+            if cur_hp < early_floor {
+                n.set_entity_health(victim, early_floor);
+            }
+        }
+
         // Training mode: refund non-fatal damage on sparring opponent.
         if cfg.training_mode && !dead && cur_hp > 0 && drop > 0 {
             let floor = (max_hp / 4).max(40);
@@ -1227,19 +1260,18 @@ impl CombatEngine {
 
         // Hit-stop weight scales with weapon heaviness & finishing blow.
         let ko = dead || n.was_ped_knocked_out(victim);
-        let weight = if ko {
-            1.35
-        } else if matches!(
-            weapon_class,
-            MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
-        ) {
-            1.2
+        let weight = if ko
+            || matches!(
+                weapon_class,
+                MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
+            ) {
+            1.15
         } else if self.ground_pound.active {
-            0.9
+            0.85
         } else {
             1.0
         };
-        self.trigger_hitstop(host, n, cfg, now_ms, weight);
+        self.trigger_hitstop(n, cfg, now_ms, weight);
 
         // Controller impact rumble scaled by hit weight.
         if cfg.controller_rumble {
@@ -1294,6 +1326,19 @@ impl CombatEngine {
                 let zone_idx = (hits_taken as usize) % DAMAGE_PACK_BODY_ZONES.len();
                 let mult = ((0.25 + 0.12 * hits_taken as f32) * intensity).clamp(0.2, 1.4);
                 n.apply_ped_damage_pack(victim, DAMAGE_PACK_BODY_ZONES[zone_idx], 0.0, mult);
+                // On blade strikes, layer an extra slash/blood mark on the torso/arm zone so
+                // knife/machete hits visibly bloody clothing from the first slash.
+                if weapon_class.is_blade() {
+                    let slash_idx = (hits_taken as usize + 1) % 4; // Upper/LowerTorso + Left/RightArm
+                    let slash_mult =
+                        ((0.45 + 0.15 * hits_taken as f32) * intensity).clamp(0.35, 1.6);
+                    n.apply_ped_damage_pack(
+                        victim,
+                        DAMAGE_PACK_BODY_ZONES[slash_idx],
+                        0.0,
+                        slash_mult,
+                    );
+                }
             }
         }
 
@@ -1408,6 +1453,31 @@ impl CombatEngine {
             }
         }
 
+        // Encourage active brawling tackles/grapples when Ground & Pound is enabled (vanilla
+        // combatbehaviour profiles set `PreferNotToTackle = true` on almost every NPC).
+        if cfg.ground_pound_mode != GroundPoundMode::Off {
+            if opp.grapple_saved.is_none() {
+                let plan: &[(u32, bool)] = &[
+                    (combat_attr::PREFER_NOT_TO_TACKLE, false),
+                    (combat_attr::ALLOW_TACKLE_RUNNING, true),
+                    (combat_attr::CAN_CHARGE, true),
+                ];
+                let mut saved = Vec::with_capacity(plan.len());
+                for &(attr, desired) in plan {
+                    let prev = n.get_ped_combat_attribute(h, attr);
+                    saved.push((attr, prev));
+                    if prev != desired {
+                        n.set_ped_combat_attribute(h, attr, desired);
+                    }
+                }
+                opp.grapple_saved = Some(saved);
+            }
+        } else if let Some(saved) = opp.grapple_saved.take() {
+            for (attr, val) in saved {
+                n.set_ped_combat_attribute(h, attr, val);
+            }
+        }
+
         // Tougher Brawler AI profile tier.
         if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla
             && opp.ai_tier_applied != cfg.brawler_ai_tier
@@ -1468,7 +1538,7 @@ impl CombatEngine {
             cfg.ground_pound_hits,
             now_ms,
         ) {
-            0.15
+            0.08
         } else {
             self.combo.desired_scale(cfg)
         };
@@ -1498,8 +1568,10 @@ impl CombatEngine {
                 || n.is_ped_ragdoll(melee_target)
                 || n.is_entity_dead(melee_target));
 
-        // 0. Prevent 1-2 hit instant KOs (sucker punches, sprint punches, environmental slams,
-        //    stealth KOs) until the target has actually taken `min_hits_before_ko` strikes.
+        // 0. Prevent 1-shot scripted killers (environmental slams, stealth kills, non-blade
+        //    executions) during early hits while leaving normal `KNOCKOUT` / `KNOCKOUT_MELEE`
+        //    branches open so melee combos never stall or pause mid-fight (early KOs are
+        //    prevented smoothly by the HP floor in `on_melee_hit`).
         let weapon_guarded = match weapon_class {
             MeleeClass::Unarmed | MeleeClass::Knuckles => true,
             MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
@@ -1518,8 +1590,6 @@ impl CombatEngine {
             let low_hp =
                 target_info.is_some_and(|o| (o.last_hp as f32) <= (o.max_hp as f32) * 0.25);
             if target_hits < cfg.min_hits_before_ko && !low_hp {
-                desired.push(adf::KNOCKOUT);
-                desired.push(adf::KNOCKOUT_MELEE);
                 desired.push(adf::KNOCKOUT_ENVIRONMENTAL);
                 desired.push(adf::STEALTH_KILL);
                 if !weapon_class.is_blade() {
@@ -1575,10 +1645,11 @@ impl CombatEngine {
             .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms)
         {
             desired.push(adf::KNOCKOUT_GRAPPLE);
-            if self
-                .ground_pound
-                .should_hold_release_flag(cfg.ground_pound_mode, now_ms)
-            {
+            if self.ground_pound.should_hold_release_flag(
+                cfg.ground_pound_mode,
+                cfg.ground_pound_hits,
+                now_ms,
+            ) {
                 desired.push(adf::GRAPPLE_RELEASE);
             }
         }
@@ -1657,13 +1728,17 @@ mod tests {
     fn hitstop_restores_after_duration() {
         let cfg = Settings {
             hitstop_duration_ms: 50,
-            hitstop_time_scale: 0.20,
+            hitstop_time_scale: 0.30,
             ..Settings::default()
         };
         let mut hs = HitStopState::default();
         let applied = hs.start(5000, cfg, 1.0, 1.0);
         assert_eq!(hs.poll(5049, applied), HitStopPoll::Active);
-        assert_eq!(hs.poll(5050, applied), HitStopPoll::Restore(1.0));
+        // First transition eases through midpoint (0.65) to avoid sudden temporal flicker.
+        assert_eq!(hs.poll(5050, applied), HitStopPoll::Step(0.65));
+        assert!(hs.active);
+        assert_eq!(hs.poll(5065, 0.65), HitStopPoll::Active);
+        assert_eq!(hs.poll(5066, 0.65), HitStopPoll::Restore(1.0));
         assert!(!hs.active);
     }
 
@@ -1697,21 +1772,23 @@ mod tests {
         // Off mode never protects.
         assert!(!gp.should_protect(GroundPoundMode::Off, 5, 1100));
 
-        // Extended mode protects up to cap then stops.
+        // Extended mode protects & holds release up to cap then stops.
         assert!(gp.should_protect(GroundPoundMode::Extended, 2, 1100));
+        assert!(gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1100));
         gp.on_hit(1200);
         assert!(gp.should_protect(GroundPoundMode::Extended, 2, 1250));
         gp.on_hit(1400);
         assert!(!gp.should_protect(GroundPoundMode::Extended, 2, 1450));
+        assert!(!gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1450));
 
         // Infinite mode ignores hit cap, holds release flag, respects cancel & 6s watchdog.
         assert!(gp.should_protect(GroundPoundMode::Infinite, 2, 3000));
-        assert!(gp.should_hold_release_flag(GroundPoundMode::Infinite, 3000));
+        assert!(gp.should_hold_release_flag(GroundPoundMode::Infinite, 2, 3000));
         assert!(!gp.should_protect(GroundPoundMode::Infinite, 2, 8000));
         gp.on_hit(8100);
         assert!(gp.should_protect(GroundPoundMode::Infinite, 2, 8200));
         gp.release_requested = true;
         assert!(!gp.should_protect(GroundPoundMode::Infinite, 2, 8250));
-        assert!(!gp.should_hold_release_flag(GroundPoundMode::Infinite, 8250));
+        assert!(!gp.should_hold_release_flag(GroundPoundMode::Infinite, 2, 8250));
     }
 }

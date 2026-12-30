@@ -360,9 +360,8 @@ impl NativeMod for BrutalCombatMod {
         host.log(
             LogLevel::Info,
             &format!(
-                "Brutal Combat v{VERSION_STR} initialized (ped_pool={} fine_time={})",
-                engine.ped_pool_available(),
-                engine.fine_time_ready()
+                "Brutal Combat v{VERSION_STR} initialized (ped_pool={})",
+                engine.ped_pool_available()
             ),
         );
         Ok(Self {
@@ -519,8 +518,8 @@ impl NativeMod for BrutalCombatMod {
                 "Hit-Stop Time Scale",
                 "Speed multiplier during hit-stop (lower feels heavier).",
                 f64::from(d.hitstop_time_scale),
-                0.05,
-                0.80,
+                0.15,
+                0.85,
                 0.05,
                 None,
                 0,
@@ -530,7 +529,7 @@ impl NativeMod for BrutalCombatMod {
                 "Hit-Stop Cooldown (ms)",
                 "Minimum time between consecutive hit-stop pulses.",
                 i64::from(d.hitstop_cooldown_ms),
-                50,
+                80,
                 1000,
                 10,
                 None,

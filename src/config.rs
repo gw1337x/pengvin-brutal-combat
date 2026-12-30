@@ -217,9 +217,9 @@ impl Default for Settings {
             scale_blade_weapons: false,
 
             hitstop_enabled: true,
-            hitstop_duration_ms: 55,
-            hitstop_time_scale: 0.15,
-            hitstop_cooldown_ms: 180,
+            hitstop_duration_ms: 40,
+            hitstop_time_scale: 0.35,
+            hitstop_cooldown_ms: 220,
             controller_rumble: true,
             knock_off_props: true,
             fight_sweat: true,
@@ -261,7 +261,7 @@ impl Settings {
         self.min_hits_before_ko = self.min_hits_before_ko.clamp(0, 15);
         self.combo_reset_sec = clamp_f32(self.combo_reset_sec, 2.0, 30.0, 8.0);
         self.hitstop_duration_ms = self.hitstop_duration_ms.clamp(15, 200);
-        self.hitstop_time_scale = clamp_f32(self.hitstop_time_scale, 0.05, 0.80, 0.15);
+        self.hitstop_time_scale = clamp_f32(self.hitstop_time_scale, 0.15, 0.85, 0.35);
         self.hitstop_cooldown_ms = self.hitstop_cooldown_ms.clamp(50, 1000);
         self.blood_intensity = clamp_f32(self.blood_intensity, 0.10, 1.00, 0.65);
         self.ground_pound_hits = self.ground_pound_hits.clamp(2, 30);

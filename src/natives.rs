@@ -1,5 +1,5 @@
-//! Verified 1.0.2.1 title native wrappers, melee enums, weapon classification, PedPool enumeration,
-//! and optional smooth hit-stop timer (`FineTime`) for Brutal Combat.
+//! Verified 1.0.2.1 title native wrappers, melee enums, weapon classification, and PedPool
+//! enumeration for Brutal Combat.
 
 use std::ptr;
 
@@ -67,6 +67,7 @@ pub mod combat_attr {
     pub const CAN_FIGHT_ARMED_WHEN_UNARMED: u32 = 23;
     pub const DISABLE_FLEE_FROM_COMBAT: u32 = 43;
     pub const PREFER_MELEE: u32 = 85;
+    pub const PREFER_NOT_TO_TACKLE: u32 = 87;
     pub const ALLOW_TACKLE_RUNNING: u32 = 119;
     pub const ALLOW_PICKUP_BETTER_WEAPONS: u32 = 134;
     pub const DISABLE_FLEE_FROM_MELEE_ARMED: u32 = 141;
@@ -1124,133 +1125,6 @@ impl PedPoolReader {
             if call_ok && handle.is_valid() && handle != player && !out.contains(&handle) {
                 out.push(handle);
             }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Smooth Hit-Stop Timer (`FineTime`, optional, yields cleanly to other mods)
-// ---------------------------------------------------------------------------
-
-const K_FINE_MIN_RVA: usize = 0x0684_7660;
-const K_FINE_SITES: [usize; 2] = [0x0222_607D, 0x0222_609C];
-const K_FINE_REGS: [u8; 2] = [0x0D, 0x1D];
-
-/// Redirects the engine's 1/30 s minimum slowed step to `1e-9` ONLY while a hit-stop pulse is
-/// active, restoring original bytes immediately after. If another mod (e.g. Overkill VI or
-/// Quicksilver) already owns the two sites, `FineTime` yields cleanly and leaves them untouched.
-pub struct FineTime {
-    ready: bool,
-    patched: bool,
-    title_base: usize,
-    saved: [[u8; 8]; 2],
-    patched_code: [[u8; 8]; 2],
-}
-
-impl FineTime {
-    pub fn new(host: Host) -> Self {
-        let mut ft = Self {
-            ready: false,
-            patched: false,
-            title_base: host.title_base(),
-            saved: [[0; 8]; 2],
-            patched_code: [[0; 8]; 2],
-        };
-        ft.try_install(host);
-        ft
-    }
-
-    fn try_install(&mut self, host: Host) {
-        if self.ready || self.title_base <= 0x10000 || host.title_timestamp() != K_BUILD_STAMP {
-            return;
-        }
-        let mem = host.memory();
-        let Some(orig_val) = (unsafe { mem.read_val::<f32>(self.title_base + K_FINE_MIN_RVA) })
-        else {
-            return;
-        };
-        if !orig_val.is_finite() || orig_val <= 0.0 || orig_val > 0.1 {
-            return;
-        }
-
-        let mut expected = [[0u8; 8]; 2];
-        for i in 0..2 {
-            let site = self.title_base + K_FINE_SITES[i];
-            let target = self.title_base + K_FINE_MIN_RVA;
-            let disp = (target as isize - (site + 8) as isize) as i32;
-            expected[i][0] = 0xC5;
-            expected[i][1] = 0xFA;
-            expected[i][2] = 0x10;
-            expected[i][3] = K_FINE_REGS[i];
-            expected[i][4..8].copy_from_slice(&disp.to_le_bytes());
-            let mut got = [0u8; 8];
-            if !mem.read(site, &mut got) || got != expected[i] {
-                return;
-            }
-        }
-
-        let tiny_bytes = 1e-9_f32.to_le_bytes();
-        let Some(stub_addr) = (unsafe { host.hooks().alloc_near_stub(&tiny_bytes) }) else {
-            return;
-        };
-
-        for i in 0..2 {
-            let site = self.title_base + K_FINE_SITES[i];
-            let disp64 = stub_addr as isize - (site + 8) as isize;
-            if disp64 < i32::MIN as isize || disp64 > i32::MAX as isize {
-                return;
-            }
-            self.saved[i] = expected[i];
-            self.patched_code[i] = expected[i];
-            self.patched_code[i][4..8].copy_from_slice(&(disp64 as i32).to_le_bytes());
-        }
-        self.ready = true;
-    }
-
-    pub const fn is_ready(&self) -> bool {
-        self.ready
-    }
-
-    pub fn set(&mut self, host: Host, on: bool) {
-        if !self.ready || self.patched == on {
-            return;
-        }
-        let mem_ext = host.memory_ext();
-        for i in 0..2 {
-            let site = self.title_base + K_FINE_SITES[i];
-            let expect = if on {
-                &self.saved[i]
-            } else {
-                &self.patched_code[i]
-            };
-            let write = if on {
-                &self.patched_code[i]
-            } else {
-                &self.saved[i]
-            };
-            let ok = unsafe { mem_ext.patch_live(site, Some(expect), write) };
-            if !ok {
-                if on && i == 1 {
-                    let _ = unsafe {
-                        mem_ext.patch_live(
-                            self.title_base + K_FINE_SITES[0],
-                            Some(&self.patched_code[0]),
-                            &self.saved[0],
-                        )
-                    };
-                }
-                if on {
-                    return;
-                }
-            }
-        }
-        self.patched = on;
-    }
-
-    pub fn remove(&mut self, host: Host) {
-        if self.ready {
-            self.set(host, false);
-            self.ready = false;
         }
     }
 }
