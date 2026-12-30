@@ -96,21 +96,96 @@ impl CombatStyleMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
+pub enum PlayerStylePreset {
+    Default = 0,
+    StreetTier1 = 1,
+    BrawlerTier2 = 2,
+    EliteFighter = 3,
+    GymBro = 4,
+    SpecialArchetype = 5,
+    BossBrawler = 6,
+}
+
+impl PlayerStylePreset {
+    pub const LABELS: [&'static str; 7] = [
+        "Default",
+        "Street Fighter (Tier 1)",
+        "Brawler (Tier 2)",
+        "Elite Fighter (Tier 3)",
+        "Gym Bro",
+        "Special Archetype",
+        "Boss Brawler",
+    ];
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::StreetTier1,
+            2 => Self::BrawlerTier2,
+            3 => Self::EliteFighter,
+            4 => Self::GymBro,
+            5 => Self::SpecialArchetype,
+            6 => Self::BossBrawler,
+            _ => Self::Default,
+        }
+    }
+
+    pub const fn as_ini(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::StreetTier1 => "tier1",
+            Self::BrawlerTier2 => "tier2",
+            Self::EliteFighter => "elite",
+            Self::GymBro => "gym_bro",
+            Self::SpecialArchetype => "special",
+            Self::BossBrawler => "boss",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "default" | "vanilla" => Some(Self::Default),
+            "1" | "tier1" | "street" => Some(Self::StreetTier1),
+            "2" | "tier2" | "brawler" => Some(Self::BrawlerTier2),
+            "3" | "tier3" | "elite" => Some(Self::EliteFighter),
+            "4" | "gym_bro" | "gymbro" => Some(Self::GymBro),
+            "5" | "special" => Some(Self::SpecialArchetype),
+            "6" | "boss" | "boss_brawler" => Some(Self::BossBrawler),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum BrawlerAiTier {
     Vanilla = 0,
     Aggressive = 1,
     Bouncer = 2,
     GymBro = 3,
     BossFighter = 4,
+    GangHeavy = 5,
+    RelentlessAggro = 6,
+    HeavyBruiser = 7,
+    BossRaina = 8,
+    BossCokehead = 9,
+    Tactical = 10,
+    Military = 11,
 }
 
 impl BrawlerAiTier {
-    pub const LABELS: [&'static str; 5] = [
+    pub const LABELS: [&'static str; 12] = [
         "Vanilla",
         "Aggressive Street",
         "Strong Bouncer",
         "Gym Bro",
-        "Boss Fighter",
+        "Boss Shackfight",
+        "Gang Heavy",
+        "Relentless Aggro",
+        "Heavy Bruiser",
+        "Boss Raina",
+        "Boss Cokehead",
+        "Tactical Enforcer",
+        "Military",
     ];
 
     pub const fn from_u32(v: u32) -> Self {
@@ -119,6 +194,13 @@ impl BrawlerAiTier {
             2 => Self::Bouncer,
             3 => Self::GymBro,
             4 => Self::BossFighter,
+            5 => Self::GangHeavy,
+            6 => Self::RelentlessAggro,
+            7 => Self::HeavyBruiser,
+            8 => Self::BossRaina,
+            9 => Self::BossCokehead,
+            10 => Self::Tactical,
+            11 => Self::Military,
             _ => Self::Vanilla,
         }
     }
@@ -130,6 +212,13 @@ impl BrawlerAiTier {
             Self::Bouncer => "bouncer",
             Self::GymBro => "gym_bro",
             Self::BossFighter => "boss",
+            Self::GangHeavy => "gang_heavy",
+            Self::RelentlessAggro => "relentless_aggro",
+            Self::HeavyBruiser => "heavy_bruiser",
+            Self::BossRaina => "boss_raina",
+            Self::BossCokehead => "boss_cokehead",
+            Self::Tactical => "tactical",
+            Self::Military => "military",
         }
     }
 
@@ -139,7 +228,51 @@ impl BrawlerAiTier {
             "1" | "aggressive" => Some(Self::Aggressive),
             "2" | "bouncer" => Some(Self::Bouncer),
             "3" | "gym_bro" | "gymbro" => Some(Self::GymBro),
-            "4" | "boss" | "boss_fighter" => Some(Self::BossFighter),
+            "4" | "boss" | "boss_fighter" | "boss_shackfight" => Some(Self::BossFighter),
+            "5" | "gang" | "gang_heavy" => Some(Self::GangHeavy),
+            "6" | "aggro" | "relentless_aggro" => Some(Self::RelentlessAggro),
+            "7" | "bruiser" | "heavy_bruiser" => Some(Self::HeavyBruiser),
+            "8" | "raina" | "boss_raina" => Some(Self::BossRaina),
+            "9" | "cokehead" | "boss_cokehead" => Some(Self::BossCokehead),
+            "10" | "tactical" | "police_tactical" => Some(Self::Tactical),
+            "11" | "military" => Some(Self::Military),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AiAttackCadence {
+    Vanilla = 0,
+    Aggressive = 1,
+    Relentless = 2,
+}
+
+impl AiAttackCadence {
+    pub const LABELS: [&'static str; 3] = ["Vanilla", "Aggressive", "Relentless"];
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Aggressive,
+            2 => Self::Relentless,
+            _ => Self::Vanilla,
+        }
+    }
+
+    pub const fn as_ini(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::Aggressive => "aggressive",
+            Self::Relentless => "relentless",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "vanilla" | "off" => Some(Self::Vanilla),
+            "1" | "aggressive" | "fast" => Some(Self::Aggressive),
+            "2" | "relentless" | "max" => Some(Self::Relentless),
             _ => None,
         }
     }
@@ -162,14 +295,23 @@ pub struct Settings {
     pub scale_blunt_weapons: bool,
     pub scale_blade_weapons: bool,
 
-    // Hit-stop & physical impact
+    // Hit-stop, impact & feedback juice
     pub hitstop_enabled: bool,
     pub hitstop_duration_ms: i32,
     pub hitstop_time_scale: f32,
     pub hitstop_cooldown_ms: i32,
     pub controller_rumble: bool,
+    pub camera_impact_shake: bool,
+    pub brawl_vocals: bool,
     pub knock_off_props: bool,
+    pub dishevel_hair: bool,
     pub fight_sweat: bool,
+
+    // Euphoria physics, rocked guard-break & execution windows
+    pub rocked_stagger: bool,
+    pub euphoria_stumbles: bool,
+    pub execution_windows: bool,
+    pub heavy_hit_disarm: bool,
 
     // Injuries & blood
     pub facial_injuries: bool,
@@ -177,20 +319,26 @@ pub struct Settings {
     pub bone_bleeding: bool,
     pub ground_blood_splats: bool,
 
-    // Ground combat
+    // Ground & environmental combat
     pub ground_stabs: bool,
     pub ground_pound_mode: GroundPoundMode,
     pub ground_pound_hits: i32,
     pub longer_knockdowns_ms: i32,
+    pub grapple_assist: bool,
+    pub hyper_env_brawling: bool,
 
-    // Weapon fights & style rules
+    // Weapon fights & player fighting styles
     pub prolonged_blade_fights: bool,
     pub prevent_auto_disarm: bool,
     pub combat_style_mode: CombatStyleMode,
+    pub player_style_preset: PlayerStylePreset,
+    pub force_combat_stance: bool,
 
-    // Opponent AI & stamina
+    // Opponent AI, crowd chaos & stamina
     pub fair_fistfights: bool,
     pub brawler_ai_tier: BrawlerAiTier,
+    pub ai_attack_cadence: AiAttackCadence,
+    pub crowd_brawl_aggression: bool,
     pub ai_melee_damage_scale: f32,
     pub second_wind_wakeups: i32,
     pub groggy_when_hurt: bool,
@@ -221,8 +369,16 @@ impl Default for Settings {
             hitstop_time_scale: 0.35,
             hitstop_cooldown_ms: 220,
             controller_rumble: true,
+            camera_impact_shake: true,
+            brawl_vocals: true,
             knock_off_props: true,
+            dishevel_hair: true,
             fight_sweat: true,
+
+            rocked_stagger: true,
+            euphoria_stumbles: false,
+            execution_windows: false,
+            heavy_hit_disarm: false,
 
             facial_injuries: true,
             blood_intensity: 0.65,
@@ -233,13 +389,19 @@ impl Default for Settings {
             ground_pound_mode: GroundPoundMode::Extended,
             ground_pound_hits: 8,
             longer_knockdowns_ms: 0,
+            grapple_assist: false,
+            hyper_env_brawling: false,
 
             prolonged_blade_fights: false,
             prevent_auto_disarm: false,
             combat_style_mode: CombatStyleMode::Standard,
+            player_style_preset: PlayerStylePreset::Default,
+            force_combat_stance: false,
 
             fair_fistfights: false,
             brawler_ai_tier: BrawlerAiTier::Vanilla,
+            ai_attack_cadence: AiAttackCadence::Vanilla,
+            crowd_brawl_aggression: false,
             ai_melee_damage_scale: 1.0,
             second_wind_wakeups: 0,
             groggy_when_hurt: false,
@@ -289,8 +451,15 @@ impl Settings {
             && (self.hitstop_time_scale - o.hitstop_time_scale).abs() < 1e-3
             && self.hitstop_cooldown_ms == o.hitstop_cooldown_ms
             && self.controller_rumble == o.controller_rumble
+            && self.camera_impact_shake == o.camera_impact_shake
+            && self.brawl_vocals == o.brawl_vocals
             && self.knock_off_props == o.knock_off_props
+            && self.dishevel_hair == o.dishevel_hair
             && self.fight_sweat == o.fight_sweat
+            && self.rocked_stagger == o.rocked_stagger
+            && self.euphoria_stumbles == o.euphoria_stumbles
+            && self.execution_windows == o.execution_windows
+            && self.heavy_hit_disarm == o.heavy_hit_disarm
             && self.facial_injuries == o.facial_injuries
             && (self.blood_intensity - o.blood_intensity).abs() < 1e-3
             && self.bone_bleeding == o.bone_bleeding
@@ -299,11 +468,17 @@ impl Settings {
             && self.ground_pound_mode == o.ground_pound_mode
             && self.ground_pound_hits == o.ground_pound_hits
             && self.longer_knockdowns_ms == o.longer_knockdowns_ms
+            && self.grapple_assist == o.grapple_assist
+            && self.hyper_env_brawling == o.hyper_env_brawling
             && self.prolonged_blade_fights == o.prolonged_blade_fights
             && self.prevent_auto_disarm == o.prevent_auto_disarm
             && self.combat_style_mode == o.combat_style_mode
+            && self.player_style_preset == o.player_style_preset
+            && self.force_combat_stance == o.force_combat_stance
             && self.fair_fistfights == o.fair_fistfights
             && self.brawler_ai_tier == o.brawler_ai_tier
+            && self.ai_attack_cadence == o.ai_attack_cadence
+            && self.crowd_brawl_aggression == o.crowd_brawl_aggression
             && (self.ai_melee_damage_scale - o.ai_melee_damage_scale).abs() < 1e-3
             && self.second_wind_wakeups == o.second_wind_wakeups
             && self.groggy_when_hurt == o.groggy_when_hurt
@@ -336,25 +511,39 @@ impl Settings {
              HitStopTimeScale={:.2}\n\
              HitStopCooldownMs={}\n\
              ControllerRumble={}\n\
+             CameraImpactShake={}\n\
+             BrawlVocals={}\n\
              KnockOffProps={}\n\
+             DishevelHair={}\n\
              FightSweat={}\n\n\
+             [Physics]\n\
+             RockedStagger={}\n\
+             EuphoriaStumbles={}\n\
+             ExecutionWindows={}\n\
+             HeavyHitDisarm={}\n\n\
              [Injuries]\n\
              FacialInjuries={}\n\
              BloodIntensity={:.2}\n\
              BoneBleeding={}\n\
              GroundBloodSplats={}\n\n\
-             [GroundCombat]\n\
+             [GroundAndEnv]\n\
              GroundStabs={}\n\
              GroundPoundMode={}\n\
              GroundPoundHits={}\n\
-             LongerKnockdownsMs={}\n\n\
-             [MeleeRules]\n\
+             LongerKnockdownsMs={}\n\
+             GrappleAssist={}\n\
+             HyperEnvBrawling={}\n\n\
+             [MeleeStyles]\n\
              ProlongedBladeFights={}\n\
              PreventAutoDisarm={}\n\
-             CombatStyleMode={}\n\n\
+             CombatStyleMode={}\n\
+             PlayerStylePreset={}\n\
+             ForceCombatStance={}\n\n\
              [Opponents]\n\
              FairFistfights={}\n\
              BrawlerAiTier={}\n\
+             AiAttackCadence={}\n\
+             CrowdBrawlAggression={}\n\
              AiMeleeDamageScale={:.2}\n\
              SecondWindWakeups={}\n\
              GroggyWhenHurt={}\n\
@@ -376,8 +565,15 @@ impl Settings {
             s.hitstop_time_scale,
             s.hitstop_cooldown_ms,
             s.controller_rumble,
+            s.camera_impact_shake,
+            s.brawl_vocals,
             s.knock_off_props,
+            s.dishevel_hair,
             s.fight_sweat,
+            s.rocked_stagger,
+            s.euphoria_stumbles,
+            s.execution_windows,
+            s.heavy_hit_disarm,
             s.facial_injuries,
             s.blood_intensity,
             s.bone_bleeding,
@@ -386,11 +582,17 @@ impl Settings {
             s.ground_pound_mode.as_ini(),
             s.ground_pound_hits,
             s.longer_knockdowns_ms,
+            s.grapple_assist,
+            s.hyper_env_brawling,
             s.prolonged_blade_fights,
             s.prevent_auto_disarm,
             s.combat_style_mode.as_ini(),
+            s.player_style_preset.as_ini(),
+            s.force_combat_stance,
             s.fair_fistfights,
             s.brawler_ai_tier.as_ini(),
+            s.ai_attack_cadence.as_ini(),
+            s.crowd_brawl_aggression,
             s.ai_melee_damage_scale,
             s.second_wind_wakeups,
             s.groggy_when_hurt,
@@ -505,12 +707,41 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
                 Some(b) => s.controller_rumble = b,
                 None => bad = true,
             },
+            "cameraimpactshake" => match parse_bool(val) {
+                Some(b) => s.camera_impact_shake = b,
+                None => bad = true,
+            },
+            "brawlvocals" => match parse_bool(val) {
+                Some(b) => s.brawl_vocals = b,
+                None => bad = true,
+            },
             "knockoffprops" => match parse_bool(val) {
                 Some(b) => s.knock_off_props = b,
                 None => bad = true,
             },
+            "dishevelhair" => match parse_bool(val) {
+                Some(b) => s.dishevel_hair = b,
+                None => bad = true,
+            },
             "fightsweat" => match parse_bool(val) {
                 Some(b) => s.fight_sweat = b,
+                None => bad = true,
+            },
+
+            "rockedstagger" => match parse_bool(val) {
+                Some(b) => s.rocked_stagger = b,
+                None => bad = true,
+            },
+            "euphoriastumbles" => match parse_bool(val) {
+                Some(b) => s.euphoria_stumbles = b,
+                None => bad = true,
+            },
+            "executionwindows" => match parse_bool(val) {
+                Some(b) => s.execution_windows = b,
+                None => bad = true,
+            },
+            "heavyhitdisarm" => match parse_bool(val) {
+                Some(b) => s.heavy_hit_disarm = b,
                 None => bad = true,
             },
 
@@ -547,6 +778,14 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
                 Ok(n) => s.longer_knockdowns_ms = n,
                 Err(_) => bad = true,
             },
+            "grappleassist" => match parse_bool(val) {
+                Some(b) => s.grapple_assist = b,
+                None => bad = true,
+            },
+            "hyperenvbrawling" => match parse_bool(val) {
+                Some(b) => s.hyper_env_brawling = b,
+                None => bad = true,
+            },
 
             "prolongedbladefights" => match parse_bool(val) {
                 Some(b) => s.prolonged_blade_fights = b,
@@ -560,6 +799,14 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
                 Some(m) => s.combat_style_mode = m,
                 None => bad = true,
             },
+            "playerstylepreset" => match PlayerStylePreset::from_ini(val) {
+                Some(p) => s.player_style_preset = p,
+                None => bad = true,
+            },
+            "forcecombatstance" => match parse_bool(val) {
+                Some(b) => s.force_combat_stance = b,
+                None => bad = true,
+            },
 
             "fairfistfights" => match parse_bool(val) {
                 Some(b) => s.fair_fistfights = b,
@@ -567,6 +814,14 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
             },
             "brawleraitier" => match BrawlerAiTier::from_ini(val) {
                 Some(t) => s.brawler_ai_tier = t,
+                None => bad = true,
+            },
+            "aiattackcadence" => match AiAttackCadence::from_ini(val) {
+                Some(c) => s.ai_attack_cadence = c,
+                None => bad = true,
+            },
+            "crowdbrawlaggression" => match parse_bool(val) {
+                Some(b) => s.crowd_brawl_aggression = b,
                 None => bad = true,
             },
             "aimeleedamagescale" => match val.parse::<f32>() {
@@ -697,8 +952,15 @@ mod tests {
             hitstop_time_scale: 0.25,
             hitstop_cooldown_ms: 300,
             controller_rumble: false,
+            camera_impact_shake: false,
+            brawl_vocals: false,
             knock_off_props: false,
+            dishevel_hair: false,
             fight_sweat: false,
+            rocked_stagger: false,
+            euphoria_stumbles: true,
+            execution_windows: true,
+            heavy_hit_disarm: true,
             facial_injuries: false,
             blood_intensity: 0.90,
             bone_bleeding: true,
@@ -707,11 +969,17 @@ mod tests {
             ground_pound_mode: GroundPoundMode::Infinite,
             ground_pound_hits: 14,
             longer_knockdowns_ms: 1500,
+            grapple_assist: true,
+            hyper_env_brawling: true,
             prolonged_blade_fights: true,
             prevent_auto_disarm: true,
             combat_style_mode: CombatStyleMode::BoxingOnly,
+            player_style_preset: PlayerStylePreset::GymBro,
+            force_combat_stance: true,
             fair_fistfights: true,
-            brawler_ai_tier: BrawlerAiTier::BossFighter,
+            brawler_ai_tier: BrawlerAiTier::BossRaina,
+            ai_attack_cadence: AiAttackCadence::Relentless,
+            crowd_brawl_aggression: true,
             ai_melee_damage_scale: 1.75,
             second_wind_wakeups: 2,
             groggy_when_hurt: true,

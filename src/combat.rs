@@ -1,20 +1,25 @@
 //! Core melee combat engine for Brutal Combat.
 //!
-//! Pure state-machine logic (`ComboTracker`, `compute_damage_scale`, `HitStopState`,
-//! `GroundPoundTracker`, `FlagOwnership`) is separated from native calls so it can be unit-tested
+//! Pure state-machine logic (`ComboTracker`, `HitStopState`, `GroundPoundTracker`,
+//! `FlagOwnership`, `PcfOwnership`) is separated from native calls so it can be unit-tested
 //! thoroughly via `cargo test`.
 
 use std::collections::{HashMap, HashSet};
 
-use pengvin_mod::input::{PAD_B, VK_BACK, VK_C, VK_ESCAPE, VK_SPACE};
+use pengvin_mod::input::{
+    PAD_B, PAD_LEFT_SHOULDER, PAD_Y, VK_BACK, VK_C, VK_ESCAPE, VK_G, VK_SPACE,
+};
 use pengvin_mod::{Host, LogLevel};
 
-use crate::config::{BrawlerAiTier, CombatStyleMode, GroundPoundMode, Settings};
+use crate::config::{
+    AiAttackCadence, BrawlerAiTier, CombatStyleMode, GroundPoundMode, PlayerStylePreset, Settings,
+};
 use crate::natives::{
-    BONE_HEAD, BONE_SPINE3, DAMAGE_PACK_BODY_ZONES, DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE,
-    EntityHandle, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader,
-    STOMP_ACTIONS, TitleNatives, Vec3, adf, combat_attr, combat_float, combat_profile,
-    health_state, melee_action_mask,
+    BONE_HEAD, BONE_NECK, BONE_SPINE3, BRAWLING_STYLE_BOSS, DAMAGE_PACK_BODY_ZONES,
+    DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard,
+    HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader, STOMP_ACTIONS,
+    TitleNatives, Vec3, adf, cam_shake, combat_attr, combat_float, combat_profile, grapple_posture,
+    health_state, melee_ability, melee_action_mask, melee_ring, pcf, rbf, speech_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -122,7 +127,6 @@ impl HitStopState {
             return HitStopPoll::Idle;
         }
         if (current_script_scale - self.applied_scale).abs() > 0.04 {
-            // Another mod or title script took ownership of time scale; release without clobbering.
             self.active = false;
             self.releasing = false;
             return HitStopPoll::YieldedExternally;
@@ -193,6 +197,48 @@ impl FlagOwnership {
 
     pub fn is_empty(&self) -> bool {
         self.owned.is_empty()
+    }
+}
+
+/// Tracks exact pre-override values for `SET_PED_CONFIG_FLAG` bits modified by this mod so every
+/// touched flag restores cleanly to its original engine value.
+#[derive(Clone, Debug, Default)]
+pub struct PcfOwnership {
+    saved: HashMap<u32, bool>,
+}
+
+impl PcfOwnership {
+    pub fn sync_desired(
+        &mut self,
+        desired: &[(u32, bool)],
+        mut on_get: impl FnMut(u32) -> bool,
+        mut on_set: impl FnMut(u32, bool),
+    ) {
+        let to_restore: Vec<(u32, bool)> = self
+            .saved
+            .iter()
+            .filter(|(flag, _)| !desired.iter().any(|(df, _)| df == *flag))
+            .map(|(&f, &orig)| (f, orig))
+            .collect();
+        for (flag, orig) in to_restore {
+            self.saved.remove(&flag);
+            on_set(flag, orig);
+        }
+        for &(flag, val) in desired {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.saved.entry(flag) {
+                let orig = on_get(flag);
+                e.insert(orig);
+                if orig != val {
+                    on_set(flag, val);
+                }
+            }
+        }
+    }
+
+    pub fn restore_all(&mut self, mut on_set: impl FnMut(u32, bool)) {
+        for (flag, orig) in self.saved.drain() {
+            on_set(flag, orig);
+        }
     }
 }
 
@@ -283,8 +329,6 @@ impl PlayerScaleGuard {
             self.orig_mod = orig;
             needs_set = true;
         } else if now_ms.wrapping_sub(self.last_refresh_ms) >= 1500 {
-            // Periodically check whether a title script changed the modifier behind our back; if
-            // so, adopt it as our new restore baseline.
             if let Some(cur) = n.get_damage_modifier_for_type(ped, DAMAGE_TYPE_MELEE)
                 && cur.is_finite()
                 && cur >= 0.0
@@ -295,7 +339,6 @@ impl PlayerScaleGuard {
             needs_set = true;
         }
 
-        // Respect title scripts that explicitly disabled player melee (`orig_mod == 0.0`).
         if self.orig_mod == 0.0 {
             if self.active {
                 self.active = false;
@@ -384,21 +427,29 @@ struct TrackedOpponent {
     last_hp: i32,
     max_hp: i32,
     hits_taken: u32,
+    head_hits: u32,
     is_human: bool,
     is_spared: bool,
     was_ragdoll: bool,
     last_seen_ms: u32,
     last_hit_ms: u32,
     last_splat_ms: u32,
+    last_stumble_ms: u32,
+    rocked_until_ms: u32,
+    drunk_applied: bool,
     bleed_intensity: f32,
     sweat: f32,
     props_knocked: bool,
     groggy_applied: bool,
+    exec_vuln_applied: bool,
     wakeups_configured: i32,
     ai_tier_applied: BrawlerAiTier,
+    cadence_applied: AiAttackCadence,
     fair_saved: Option<SavedCombatTuning>,
+    crowd_saved: Option<SavedCombatTuning>,
     grapple_saved: Option<Vec<(u32, bool)>>,
     flags: FlagOwnership,
+    pcf: PcfOwnership,
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +458,7 @@ struct TrackedOpponent {
 
 pub struct CombatEngine {
     pool: PedPoolReader,
+    env_guard: EnvMeleeGuard,
     player: EntityHandle,
     player_last_hp: i32,
     player_sweat: f32,
@@ -414,11 +466,15 @@ pub struct CombatEngine {
     player_scale: PlayerScaleGuard,
     stamina: StaminaGuard,
     ai_dmg_applied: Option<f32>,
+    vocals_override_active: bool,
+    stance_forced: bool,
+    applied_player_preset: PlayerStylePreset,
     style_overridden: bool,
     combo: ComboTracker,
     hitstop: HitStopState,
     ground_pound: GroundPoundTracker,
     last_stomp_swap_ms: u32,
+    last_grapple_assist_ms: u32,
     stomp_cycle: usize,
     opponents: HashMap<EntityHandle, TrackedOpponent>,
     nearby_buf: Vec<EntityHandle>,
@@ -431,6 +487,7 @@ impl CombatEngine {
     pub fn new(host: Host) -> Self {
         Self {
             pool: PedPoolReader::new(host),
+            env_guard: EnvMeleeGuard::new(host),
             player: EntityHandle::ZERO,
             player_last_hp: 0,
             player_sweat: 0.0,
@@ -438,11 +495,15 @@ impl CombatEngine {
             player_scale: PlayerScaleGuard::default(),
             stamina: StaminaGuard::default(),
             ai_dmg_applied: None,
+            vocals_override_active: false,
+            stance_forced: false,
+            applied_player_preset: PlayerStylePreset::Default,
             style_overridden: false,
             combo: ComboTracker::default(),
             hitstop: HitStopState::default(),
             ground_pound: GroundPoundTracker::default(),
             last_stomp_swap_ms: 0,
+            last_grapple_assist_ms: 0,
             stomp_cycle: 0,
             opponents: HashMap::new(),
             nearby_buf: Vec::with_capacity(32),
@@ -470,24 +531,23 @@ impl CombatEngine {
             return;
         }
         let mut target = n.get_melee_target_for_ped(player);
-        if !n.does_entity_exist(target) {
-            // Fall back to the closest tracked human opponent.
-            if let Some(p_pos) = n.get_entity_coords(player, true) {
-                let mut best: Option<(f32, EntityHandle)> = None;
-                for &h in self.opponents.keys() {
-                    if !n.does_entity_exist(h) || !n.is_ped_human(h) {
-                        continue;
-                    }
-                    if let Some(pos) = n.get_entity_coords(h, false) {
-                        let d2 = p_pos.dist_sq(pos);
-                        if d2 < 25.0 && best.is_none_or(|(bd, _)| d2 < bd) {
-                            best = Some((d2, h));
-                        }
+        if !n.does_entity_exist(target)
+            && let Some(p_pos) = n.get_entity_coords(player, true)
+        {
+            let mut best: Option<(f32, EntityHandle)> = None;
+            for &h in self.opponents.keys() {
+                if !n.does_entity_exist(h) || !n.is_ped_human(h) {
+                    continue;
+                }
+                if let Some(pos) = n.get_entity_coords(h, false) {
+                    let d2 = p_pos.dist_sq(pos);
+                    if d2 < 25.0 && best.is_none_or(|(bd, _)| d2 < bd) {
+                        best = Some((d2, h));
                     }
                 }
-                if let Some((_, h)) = best {
-                    target = h;
-                }
+            }
+            if let Some((_, h)) = best {
+                target = h;
             }
         }
         if !n.does_entity_exist(target) {
@@ -514,8 +574,10 @@ impl CombatEngine {
         let player = n.player_ped_id();
         if n.does_entity_exist(player) {
             n.reset_ped_brawling_style(player);
+            n.set_ped_melee_ability(player, melee_ability::DEFAULT);
         }
         self.style_overridden = false;
+        self.applied_player_preset = PlayerStylePreset::Default;
         host.toast("Brutal Combat: reset player fighting style.", 2000);
     }
 
@@ -526,20 +588,40 @@ impl CombatEngine {
         self.restore_hitstop(n);
         self.player_scale.restore(n);
         self.stamina.restore(n);
+        self.env_guard.restore(host);
+
         if self.ai_dmg_applied.take().is_some() {
             n.reset_ai_melee_weapon_damage_modifier();
         }
+        if self.vocals_override_active {
+            for id in speech_event::ALL_BRAWL {
+                n.remove_speech_event_override(id);
+            }
+            self.vocals_override_active = false;
+        }
+
         let player = self.player;
         if player.is_valid() && n.does_entity_exist(player) {
             self.player_flags
                 .clear_all(|f| n.clear_melee_action_disable_flag(player, f));
-            if self.style_overridden {
+            if self.stance_forced {
+                n.clear_ped_combat_stance(player);
+                n.set_action_mode_forced_for_player(false);
+            }
+            if self.style_overridden || self.applied_player_preset != PlayerStylePreset::Default {
                 n.reset_ped_brawling_style(player);
+                n.set_ped_melee_ability(player, melee_ability::DEFAULT);
             }
         } else {
             self.player_flags = FlagOwnership::default();
+            if self.stance_forced {
+                n.set_action_mode_forced_for_player(false);
+            }
         }
+        self.stance_forced = false;
         self.style_overridden = false;
+        self.applied_player_preset = PlayerStylePreset::Default;
+
         self.clear_all_opponents(n);
         self.ground_pound.reset();
         self.combo.reset();
@@ -565,12 +647,23 @@ impl CombatEngine {
     fn restore_opponent(n: TitleNatives, opp: &mut TrackedOpponent) {
         if !opp.handle.is_valid() || !n.does_entity_exist(opp.handle) {
             opp.flags = FlagOwnership::default();
+            opp.pcf = PcfOwnership::default();
             return;
         }
         let h = opp.handle;
         opp.flags
             .clear_all(|f| n.clear_melee_action_disable_flag(h, f));
+        opp.pcf
+            .restore_all(|flag, orig| n.set_ped_config_flag(h, flag, orig));
         if let Some(saved) = opp.fair_saved.take() {
+            for (attr, val) in saved.attrs {
+                n.set_ped_combat_attribute(h, attr, val);
+            }
+            for (idx, val) in saved.floats {
+                n.set_combat_float(h, idx, val);
+            }
+        }
+        if let Some(saved) = opp.crowd_saved.take() {
             for (attr, val) in saved.attrs {
                 n.set_ped_combat_attribute(h, attr, val);
             }
@@ -583,10 +676,28 @@ impl CombatEngine {
                 n.set_ped_combat_attribute(h, attr, val);
             }
         }
+        if opp.cadence_applied != AiAttackCadence::Vanilla {
+            Self::reset_attack_cadence(n, h);
+            opp.cadence_applied = AiAttackCadence::Vanilla;
+        }
+        if opp.drunk_applied {
+            n.reset_ped_drunkness(h);
+            opp.drunk_applied = false;
+        }
         if opp.groggy_applied {
             n.fake_set_ped_loco_injured(h, false, 0.0);
             opp.groggy_applied = false;
         }
+        if opp.exec_vuln_applied {
+            n.set_entity_vulnerable_to_execution(h, false);
+            opp.exec_vuln_applied = false;
+        }
+    }
+
+    fn reset_attack_cadence(n: TitleNatives, h: EntityHandle) {
+        n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::PRIMARY);
+        n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::SECONDARY);
+        n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::OUTER);
     }
 
     fn clear_all_opponents(&mut self, n: TitleNatives) {
@@ -599,14 +710,20 @@ impl CombatEngine {
     pub fn tick(&mut self, host: Host, cfg: Settings, player_ready: bool) {
         let n = TitleNatives::new(host.natives());
 
+        let any_active_state = self.player_scale.active
+            || self.hitstop.active
+            || !self.player_flags.is_empty()
+            || !self.opponents.is_empty()
+            || self.ai_dmg_applied.is_some()
+            || self.stamina.active
+            || self.vocals_override_active
+            || self.stance_forced
+            || self.env_guard.is_active()
+            || self.style_overridden
+            || self.applied_player_preset != PlayerStylePreset::Default;
+
         if !cfg.enabled || !player_ready {
-            if self.player_scale.active
-                || self.hitstop.active
-                || !self.player_flags.is_empty()
-                || !self.opponents.is_empty()
-                || self.ai_dmg_applied.is_some()
-                || self.stamina.active
-            {
+            if any_active_state {
                 self.restore_all(host);
             }
             return;
@@ -614,7 +731,7 @@ impl CombatEngine {
 
         // Pause safely during loading screens, fade-outs, or cutscenes.
         if n.is_loading_screen_active() || n.is_screen_faded_out() || n.is_cutscene_playing() {
-            if self.player_scale.active || self.hitstop.active || !self.player_flags.is_empty() {
+            if any_active_state {
                 self.restore_all(host);
             }
             return;
@@ -622,7 +739,7 @@ impl CombatEngine {
 
         let player = n.player_ped_id();
         if !n.does_entity_exist(player) || n.is_entity_dead(player) {
-            if self.player_scale.active || self.hitstop.active || !self.player_flags.is_empty() {
+            if any_active_state {
                 self.restore_all(host);
             }
             self.player = EntityHandle::ZERO;
@@ -645,6 +762,11 @@ impl CombatEngine {
             self.player_scale.restore(n);
             self.player_flags
                 .clear_all(|f| n.clear_melee_action_disable_flag(player, f));
+            if self.stance_forced {
+                n.clear_ped_combat_stance(player);
+                n.set_action_mode_forced_for_player(false);
+                self.stance_forced = false;
+            }
             self.ground_pound.reset();
             return;
         }
@@ -664,8 +786,8 @@ impl CombatEngine {
         let melee_target = n.get_melee_target_for_ped(player);
         let is_grappling = n.get_ped_is_grappling(player);
 
-        // 5. Global AI melee damage modifier & player stamina multiplier.
-        self.update_global_modifiers(n, player, cfg, in_melee || is_grappling);
+        // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
+        self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
 
         // 6. Training mode: compensate non-fatal melee damage taken by the player.
         self.update_player_training(n, player, cfg);
@@ -690,10 +812,15 @@ impl CombatEngine {
             );
         }
 
-        // 9. Continuing ground-and-pound state tracking (Off / Extended / Infinite).
+        // 9. Optional on-demand Grapple Assist (`G` / `LB + Y`) near an engaged opponent.
+        if cfg.grapple_assist && !is_grappling && weapon_class != MeleeClass::None {
+            self.update_grapple_assist(host, n, player, player_pos, melee_target, cfg, now_ms);
+        }
+
+        // 10. Continuing ground-and-pound state tracking (Off / Extended / Infinite).
         self.update_ground_pound(host, n, player, melee_target, is_grappling, cfg, now_ms);
 
-        // 10. Process tracked opponents (confirmed melee hits, injuries, blood, AI, knockdowns).
+        // 11. Process tracked opponents (confirmed melee hits, injuries, Euphoria, AI, knockdowns).
         self.process_opponents(
             host,
             n,
@@ -705,15 +832,15 @@ impl CombatEngine {
             now_ms,
         );
 
-        // 11. Apply outgoing melee damage scaling (AFTER reading last frame's damage so damage is
+        // 12. Apply outgoing melee damage scaling (AFTER reading last frame's damage so damage is
         //     never measured against the next frame's scale).
         self.update_player_damage_scale(n, player, melee_target, weapon_class, cfg, now_ms);
 
-        // 12. Sync owned `ADF_*` flags on player (prolonged blades, prevent disarm, fighting style
-        //     rules, ground-and-pound knockout/release control).
+        // 13. Sync owned `ADF_*` flags on player (prolonged blades, prevent disarm, fighting style
+        //     rules, hyper-env brawling, ground-and-pound knockout/release control).
         self.update_player_adf_flags(n, player, melee_target, weapon_class, cfg, now_ms);
 
-        // 13. Prune stale/despawned opponents periodically.
+        // 14. Prune stale/despawned opponents periodically.
         if now_ms.wrapping_sub(self.last_prune_ms) >= 2000 {
             self.last_prune_ms = now_ms;
             self.prune_opponents(n, now_ms);
@@ -744,6 +871,7 @@ impl CombatEngine {
 
     fn update_global_modifiers(
         &mut self,
+        host: Host,
         n: TitleNatives,
         player: EntityHandle,
         cfg: Settings,
@@ -766,6 +894,82 @@ impl CombatEngine {
         } else {
             self.stamina.restore(n);
         }
+
+        // Environmental melee detection range expansion ("Bar Fight Mode").
+        self.env_guard.set_enabled(host, cfg.hyper_env_brawling);
+
+        // Brawl taunts, victory flourishes, and combat riff speech overrides.
+        if cfg.brawl_vocals && !self.vocals_override_active {
+            for id in speech_event::ALL_BRAWL {
+                n.add_speech_event_override(id, 1, true);
+            }
+            self.vocals_override_active = true;
+        } else if !cfg.brawl_vocals && self.vocals_override_active {
+            for id in speech_event::ALL_BRAWL {
+                n.remove_speech_event_override(id);
+            }
+            self.vocals_override_active = false;
+        }
+
+        // Force ready fighting stance during melee brawls if enabled.
+        let want_stance = cfg.force_combat_stance && active_fight;
+        if want_stance && !self.stance_forced {
+            n.enable_ped_combat_stance(player, true);
+            n.set_action_mode_forced_for_player(true);
+            self.stance_forced = true;
+        } else if !want_stance && self.stance_forced {
+            n.clear_ped_combat_stance(player);
+            n.set_action_mode_forced_for_player(false);
+            self.stance_forced = false;
+        }
+
+        // Player fighting style / melee ability preset selector.
+        if cfg.player_style_preset != self.applied_player_preset {
+            match cfg.player_style_preset {
+                PlayerStylePreset::Default => {
+                    n.set_ped_melee_ability(player, melee_ability::DEFAULT);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::StreetTier1 => {
+                    n.set_ped_melee_ability(player, melee_ability::TIER1);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::BrawlerTier2 => {
+                    n.set_ped_melee_ability(player, melee_ability::TIER2);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::EliteFighter => {
+                    n.set_ped_melee_ability(player, melee_ability::ELITE);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::GymBro => {
+                    n.set_ped_melee_ability(player, melee_ability::GYM_BRO);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::SpecialArchetype => {
+                    n.set_ped_melee_ability(player, melee_ability::SPECIAL);
+                    n.reset_ped_brawling_style(player);
+                    self.style_overridden = false;
+                }
+                PlayerStylePreset::BossBrawler => {
+                    n.set_ped_melee_ability(player, melee_ability::ELITE);
+                    n.set_ped_brawling_style(player, BRAWLING_STYLE_BOSS);
+                    self.style_overridden = true;
+                }
+            }
+            self.applied_player_preset = cfg.player_style_preset;
+            if cfg.debug_log {
+                host.log(
+                    LogLevel::Debug,
+                    &format!("Applied player style preset {:?}", cfg.player_style_preset),
+                );
+            }
+        }
     }
 
     fn update_player_training(&mut self, n: TitleNatives, player: EntityHandle, cfg: Settings) {
@@ -776,7 +980,6 @@ impl CombatEngine {
             && cur_hp > 0
             && cur_hp < self.player_last_hp
         {
-            // Compensate non-fatal melee damage taken while sparring so long sessions stay fun.
             let drop = self.player_last_hp - cur_hp;
             let in_fight = n.is_ped_in_melee_combat(player) || n.get_ped_is_being_grappled(player);
             if in_fight && drop > 0 && drop < max_hp / 2 {
@@ -838,21 +1041,29 @@ impl CombatEngine {
                 last_hp: hp,
                 max_hp,
                 hits_taken: 0,
+                head_hits: 0,
                 is_human,
                 is_spared,
                 was_ragdoll: n.is_ped_ragdoll(h),
                 last_seen_ms: now_ms,
                 last_hit_ms: 0,
                 last_splat_ms: 0,
+                last_stumble_ms: 0,
+                rocked_until_ms: 0,
+                drunk_applied: false,
                 bleed_intensity: 0.0,
                 sweat: 0.0,
                 props_knocked: false,
                 groggy_applied: false,
+                exec_vuln_applied: false,
                 wakeups_configured: 0,
                 ai_tier_applied: BrawlerAiTier::Vanilla,
+                cadence_applied: AiAttackCadence::Vanilla,
                 fair_saved: None,
+                crowd_saved: None,
                 grapple_saved: None,
                 flags: FlagOwnership::default(),
+                pcf: PcfOwnership::default(),
             },
         );
     }
@@ -869,7 +1080,7 @@ impl CombatEngine {
         cfg: Settings,
         now_ms: u32,
     ) {
-        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 500 {
+        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 300 {
             return;
         }
         let performing_stomp = STOMP_ACTIONS
@@ -879,7 +1090,6 @@ impl CombatEngine {
             return;
         }
 
-        // Resolve the downed/dead target closest to the player (preferring melee_target if valid).
         let mut target = EntityHandle::ZERO;
         if melee_target.is_valid()
             && n.does_entity_exist(melee_target)
@@ -934,6 +1144,99 @@ impl CombatEngine {
         }
     }
 
+    fn player_pressed_grapple_assist(host: Host) -> bool {
+        let input = host.input();
+        if input.is_key_down(VK_G) {
+            return true;
+        }
+        if let Some(pad) = input.pad_state(0)
+            && (pad.buttons & (PAD_LEFT_SHOULDER | PAD_Y)) == (PAD_LEFT_SHOULDER | PAD_Y)
+        {
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_grapple_assist(
+        &mut self,
+        host: Host,
+        n: TitleNatives,
+        player: EntityHandle,
+        player_pos: Vec3,
+        melee_target: EntityHandle,
+        cfg: Settings,
+        now_ms: u32,
+    ) {
+        if now_ms.wrapping_sub(self.last_grapple_assist_ms) < 1200 {
+            return;
+        }
+        if !Self::player_pressed_grapple_assist(host) {
+            return;
+        }
+        if n.is_incapacitated(player) || n.is_ped_ragdoll(player) {
+            return;
+        }
+
+        let mut target = EntityHandle::ZERO;
+        if melee_target.is_valid()
+            && n.does_entity_exist(melee_target)
+            && let Some(pos) = n.get_entity_coords(melee_target, true)
+            && player_pos.dist_sq(pos) <= 9.0
+        {
+            target = melee_target;
+        }
+        if !target.is_valid() {
+            let mut best: Option<(f32, EntityHandle)> = None;
+            for opp in self.opponents.values() {
+                if !opp.is_human || (cfg.spare_story_peds && opp.is_spared) {
+                    continue;
+                }
+                if !n.does_entity_exist(opp.handle)
+                    || n.is_entity_dead(opp.handle)
+                    || n.is_ped_dead_or_dying(opp.handle)
+                    || n.is_ped_ragdoll(opp.handle)
+                    || n.is_incapacitated(opp.handle)
+                {
+                    continue;
+                }
+                if let Some(pos) = n.get_entity_coords(opp.handle, true) {
+                    let d2 = player_pos.dist_sq(pos);
+                    if d2 <= 7.84 && best.is_none_or(|(bd, _)| d2 < bd) {
+                        best = Some((d2, opp.handle));
+                    }
+                }
+            }
+            if let Some((_, h)) = best {
+                target = h;
+            }
+        }
+        if !target.is_valid() {
+            return;
+        }
+        if n.is_entity_dead(target)
+            || n.is_ped_dead_or_dying(target)
+            || n.is_ped_ragdoll(target)
+            || n.is_incapacitated(target)
+        {
+            return;
+        }
+        if let Some(opp) = self.opponents.get(&target)
+            && (!opp.is_human || (cfg.spare_story_peds && opp.is_spared))
+        {
+            return;
+        }
+
+        let ok = n.task_grapple(player, target, true);
+        self.last_grapple_assist_ms = now_ms;
+        if cfg.debug_log {
+            host.log(
+                LogLevel::Debug,
+                &format!("Grapple Assist triggered -> ok={ok}"),
+            );
+        }
+    }
+
     fn player_pressed_release(host: Host) -> bool {
         let input = host.input();
         if input.is_key_down(VK_ESCAPE)
@@ -974,7 +1277,20 @@ impl CombatEngine {
             return;
         }
 
-        // Find who the player is currently grappling.
+        // Skip non-combat grapple postures (arresting or body dragging).
+        let posture = n.get_ped_grapple_action(player);
+        if posture == grapple_posture::GS_ARREST || posture == grapple_posture::GS_DRAGGING {
+            if self.ground_pound.active {
+                let prev = self.ground_pound.victim;
+                self.ground_pound.reset();
+                if let Some(opp) = self.opponents.get_mut(&prev) {
+                    opp.flags
+                        .clear_all(|f| n.clear_melee_action_disable_flag(prev, f));
+                }
+            }
+            return;
+        }
+
         // Verified in c_211b7b0.c:39262: `GET_PED_GRAPPLER(player)` reads Task 0x84 +0x838
         // directly and returns the victim handle immediately, even if `melee_target` cleared.
         let mut victim = n.get_ped_grappler(player);
@@ -1004,7 +1320,6 @@ impl CombatEngine {
         }
         self.ensure_tracked(n, victim, now_ms);
 
-        // Respect spare_story_peds and animals so scripted grapples are never disrupted.
         if let Some(opp) = self.opponents.get(&victim)
             && (!opp.is_human || (cfg.spare_story_peds && opp.is_spared))
         {
@@ -1013,19 +1328,17 @@ impl CombatEngine {
 
         self.ground_pound.enter(victim, now_ms);
 
-        if cfg.debug_log {
-            let action = n.get_ped_grapple_action(player);
-            if action != self.ground_pound.last_logged_action {
-                self.ground_pound.last_logged_action = action;
-                let state = n.get_ped_grapple_state(player);
-                host.log(
-                    LogLevel::Debug,
-                    &format!(
-                        "Grapple active: state={state} action=0x{action:08X} hits={}",
-                        self.ground_pound.hits_landed
-                    ),
-                );
-            }
+        if cfg.debug_log && posture != self.ground_pound.last_logged_action {
+            self.ground_pound.last_logged_action = posture;
+            let state = n.get_ped_grapple_state(player);
+            host.log(
+                LogLevel::Debug,
+                &format!(
+                    "Grapple active: state={state} posture={} (0x{posture:08X}) hits={}",
+                    grapple_posture::name(posture),
+                    self.ground_pound.hits_landed
+                ),
+            );
         }
 
         if Self::player_pressed_release(host) {
@@ -1052,8 +1365,6 @@ impl CombatEngine {
                 |f| n.clear_melee_action_disable_flag(victim, f),
             );
 
-            // Keep the victim well above the KO/death threshold while protection is active so
-            // Task 0x84 does not terminate early on death/KO before the configured hit count.
             if protect {
                 let hp = n.get_entity_health(victim);
                 let floor = (opp.max_hp * 45 / 100).max(55).min(opp.max_hp);
@@ -1107,11 +1418,11 @@ impl CombatEngine {
                 )
             };
 
-            // Configure opponent AI / fair fistfights / second-wind KO wake-ups while engaged.
-            if is_human && !dead && !(cfg.spare_story_peds && is_spared) {
+            let allow_ai_rules = is_human && !dead && !(cfg.spare_story_peds && is_spared);
+            if allow_ai_rules {
                 let engaged = opp_in_melee
                     || n.get_melee_target_for_ped(h) == player
-                    || (player_in_melee && dist < 5.5);
+                    || (player_in_melee && dist < 6.5);
                 if engaged {
                     self.apply_opponent_rules(n, h, cfg);
                 }
@@ -1140,6 +1451,7 @@ impl CombatEngine {
                         cur_hp,
                         max_hp,
                         dead,
+                        ragdoll,
                         weapon_class,
                         cfg,
                         now_ms,
@@ -1147,38 +1459,95 @@ impl CombatEngine {
                 }
             }
 
-            // Longer knockdowns: extend get-up timer once on transition into ragdoll during a fight.
-            if cfg.longer_knockdowns_ms > 0
-                && is_human
+            // Longer knockdowns + fight hair dishevelment on knockdown transition.
+            if is_human
                 && !dead
                 && ragdoll
                 && !prev_ragdoll
-                && !(cfg.spare_story_peds && is_spared)
                 && self
                     .opponents
                     .get(&h)
                     .is_some_and(|o| now_ms.wrapping_sub(o.last_hit_ms) <= 1500)
-                && !n.is_ragdoll_timer_active(h)
             {
-                n.block_ped_getup_for_time(h, cfg.longer_knockdowns_ms);
+                if cfg.dishevel_hair {
+                    n.add_ped_hair_messiness(h, 0.75, 0.35);
+                }
+                if cfg.longer_knockdowns_ms > 0
+                    && !(cfg.spare_story_peds && is_spared)
+                    && !n.is_ragdoll_timer_active(h)
+                {
+                    n.block_ped_getup_for_time(h, cfg.longer_knockdowns_ms);
+                }
             }
 
-            // Update cached HP & ragdoll state (accounting for training mode refund if applied).
+            // Update cached HP, ragdoll state, rocked/guard-break PCF flags, groggy & execution.
             let post_hp = n.get_entity_health(h);
             if let Some(opp) = self.opponents.get_mut(&h) {
                 opp.last_hp = post_hp;
                 opp.was_ragdoll = ragdoll;
                 opp.last_seen_ms = now_ms;
 
+                let is_rocked = cfg.rocked_stagger
+                    && allow_ai_rules
+                    && opp.rocked_until_ms != 0
+                    && opp.rocked_until_ms.wrapping_sub(now_ms) < 0x8000_0000;
+                let low_hp = post_hp > 0 && (post_hp as f32) <= (opp.max_hp as f32) * 0.35;
+
+                // Sync owned `PCF_*` flags on opponent (all reversible).
+                let mut desired_pcf: Vec<(u32, bool)> = Vec::with_capacity(8);
+                if allow_ai_rules {
+                    if cfg.knock_off_props {
+                        desired_pcf.push((pcf::CAN_LOSE_PROPS_ON_DAMAGE, true));
+                    }
+                    if is_rocked {
+                        desired_pcf.push((pcf::DISABLE_MELEE_BLOCKING, true));
+                        desired_pcf.push((pcf::DISABLE_EVASIVE_STEP, true));
+                        desired_pcf.push((pcf::ACTIVATE_RAGDOLL_FROM_MINOR_PLAYER_CONTACT, true));
+                        desired_pcf.push((pcf::DISABLE_STAMINA_REGEN, true));
+                    }
+                    if cfg.crowd_brawl_aggression && opp.crowd_saved.is_some() {
+                        desired_pcf.push((pcf::SHOUT_TO_GROUP_ON_PLAYER_MELEE, true));
+                        desired_pcf.push((pcf::FORCE_IGNORE_MELEE_ACTIVE_COMBATANT, true));
+                        desired_pcf.push((pcf::PREVENT_ALL_MELEE_TAUNTS, true));
+                    }
+                    if cfg.bone_bleeding && opp.bleed_intensity > 0.0 {
+                        desired_pcf.push((pcf::FORCE_BLEEDING, true));
+                    }
+                }
+                opp.pcf.sync_desired(
+                    &desired_pcf,
+                    |flag| n.get_ped_config_flag(h, flag),
+                    |flag, val| n.set_ped_config_flag(h, flag, val),
+                );
+
+                // Clear drunkness if rocked stagger was turned off or opponent died.
+                if opp.drunk_applied && (dead || !cfg.rocked_stagger) {
+                    n.reset_ped_drunkness(h);
+                    opp.drunk_applied = false;
+                }
+
+                // Execution vulnerability window on rocked / critically low-HP opponents.
+                let want_exec_vuln = cfg.execution_windows
+                    && allow_ai_rules
+                    && !ragdoll
+                    && (is_rocked
+                        || (opp.hits_taken >= 3
+                            && post_hp > 0
+                            && (post_hp as f32) <= (opp.max_hp as f32) * 0.30));
+                if want_exec_vuln && !opp.exec_vuln_applied {
+                    n.set_entity_vulnerable_to_execution(h, true);
+                    opp.exec_vuln_applied = true;
+                } else if !want_exec_vuln && opp.exec_vuln_applied {
+                    n.set_entity_vulnerable_to_execution(h, false);
+                    opp.exec_vuln_applied = false;
+                }
+
                 // Groggy hurt stance when low HP during an active brawl.
                 if cfg.groggy_when_hurt
-                    && is_human
-                    && !dead
+                    && allow_ai_rules
                     && !ragdoll
-                    && !(cfg.spare_story_peds && is_spared)
                     && opp.hits_taken >= 3
-                    && post_hp > 0
-                    && (post_hp as f32) <= (opp.max_hp as f32) * 0.35
+                    && low_hp
                 {
                     if !opp.groggy_applied {
                         n.fake_set_ped_loco_injured(h, true, 1.0);
@@ -1204,6 +1573,7 @@ impl CombatEngine {
         cur_hp: i32,
         max_hp: i32,
         dead: bool,
+        ragdoll: bool,
         weapon_class: MeleeClass,
         cfg: Settings,
         now_ms: u32,
@@ -1214,18 +1584,27 @@ impl CombatEngine {
         }
 
         let bone = n.get_ped_last_damage_bone(victim);
-        let head_hit = bone.is_none_or(|b| b == BONE_HEAD || b == 0x9995);
+        let head_hit = bone.is_none_or(|b| b == BONE_HEAD || b == BONE_NECK);
 
-        let (hits_taken, is_human, is_spared) = if let Some(opp) = self.opponents.get_mut(&victim) {
-            opp.hits_taken = opp.hits_taken.saturating_add(1);
-            opp.last_hit_ms = now_ms;
-            (opp.hits_taken, opp.is_human, opp.is_spared)
-        } else {
-            return;
-        };
+        let (hits_taken, head_hits, is_human, is_spared) =
+            if let Some(opp) = self.opponents.get_mut(&victim) {
+                opp.hits_taken = opp.hits_taken.saturating_add(1);
+                if head_hit {
+                    opp.head_hits = opp.head_hits.saturating_add(1);
+                }
+                opp.last_hit_ms = now_ms;
+                (opp.hits_taken, opp.head_hits, opp.is_human, opp.is_spared)
+            } else {
+                return;
+            };
+
+        let heavy_weapon = matches!(
+            weapon_class,
+            MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
+        );
 
         // Early-hit HP floor: prevent 1-2 hit KOs on the first `min_hits_before_ko` strikes
-        // WITHOUT blocking normal melee combo branches (which avoids any fighting pause).
+        // WITHOUT blocking normal melee combo branches (avoids any fighting pause).
         let weapon_guarded = match weapon_class {
             MeleeClass::Unarmed | MeleeClass::Knuckles => true,
             MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
@@ -1260,11 +1639,7 @@ impl CombatEngine {
 
         // Hit-stop weight scales with weapon heaviness & finishing blow.
         let ko = dead || n.was_ped_knocked_out(victim);
-        let weight = if ko
-            || matches!(
-                weapon_class,
-                MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
-            ) {
+        let weight = if ko || heavy_weapon {
             1.15
         } else if self.ground_pound.active {
             0.85
@@ -1277,10 +1652,7 @@ impl CombatEngine {
         if cfg.controller_rumble {
             let (dur, freq) = if ko {
                 (170, 235)
-            } else if matches!(
-                weapon_class,
-                MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
-            ) {
+            } else if heavy_weapon {
                 (120, 200)
             } else if head_hit {
                 (85, 165)
@@ -1290,8 +1662,34 @@ impl CombatEngine {
             n.set_control_shake(dur, freq);
         }
 
+        // Subtle gameplay camera shake on heavy blows, head hits, and knockouts.
+        if cfg.camera_impact_shake && (ko || heavy_weapon || head_hit || hits_taken % 3 == 0) {
+            let amp = if ko {
+                0.42
+            } else if heavy_weapon {
+                0.30
+            } else if head_hit {
+                0.20
+            } else {
+                0.14
+            };
+            n.shake_gameplay_cam(cam_shake::HAND_SHAKE, amp);
+        }
+
         if !is_human {
             return;
+        }
+
+        // Pain vocals on solid strikes (skip on corpses).
+        if cfg.brawl_vocals && !dead && (head_hit || heavy_weapon || hits_taken % 2 == 0) {
+            let pain_id = if ko || heavy_weapon {
+                7
+            } else if head_hit {
+                4
+            } else {
+                2
+            };
+            n.play_pain(victim, pain_id, (drop as f32).clamp(10.0, 80.0));
         }
 
         // Knock off hats/glasses on heavy head strikes.
@@ -1303,6 +1701,63 @@ impl CombatEngine {
         {
             n.knock_off_ped_prop(victim, true, true, false);
             opp.props_knocked = true;
+        }
+
+        // Fight hair dishevelment on head strikes or heavy blows.
+        if cfg.dishevel_hair && (head_hit || heavy_weapon || ko) {
+            let delta = if ko || heavy_weapon { 0.85 } else { 0.50 };
+            n.add_ped_hair_messiness(victim, delta, 0.30);
+        }
+
+        // Rocked / Concussed Euphoria stagger + Guard-Break window after stacked head strikes or
+        // heavy low-HP damage.
+        let low_hp = cur_hp > 0 && (cur_hp as f32) <= (max_hp as f32) * 0.40;
+        let can_affect_ai = !dead && !(cfg.spare_story_peds && is_spared);
+        if cfg.rocked_stagger
+            && can_affect_ai
+            && !ragdoll
+            && (head_hits >= 3 || (heavy_weapon && head_hit) || (low_hp && hits_taken >= 4))
+            && let Some(opp) = self.opponents.get_mut(&victim)
+        {
+            let newly_rocked =
+                opp.rocked_until_ms == 0 || now_ms.wrapping_sub(opp.rocked_until_ms) < 0x8000_0000;
+            opp.rocked_until_ms = now_ms.wrapping_add(4500);
+            if newly_rocked {
+                n.add_ped_drunkness(victim, 0.42, 5.0);
+                opp.drunk_applied = true;
+            }
+        }
+
+        // Optional Euphoria active-balance stumble on heavy blows to rocked/low-HP opponents.
+        if cfg.euphoria_stumbles
+            && can_affect_ai
+            && !ragdoll
+            && !self.ground_pound.active
+            && (heavy_weapon || head_hits >= 4 || (low_hp && head_hit))
+            && let Some(opp) = self.opponents.get_mut(&victim)
+            && now_ms.wrapping_sub(opp.last_stumble_ms) >= 3500
+        {
+            opp.last_stumble_ms = now_ms;
+            n.clear_ragdoll_blocking_flags(victim, rbf::MELEE_ALL);
+            n.set_suppress_low_lod_ragdoll(victim, true);
+            let _ = n.request_balance_stumble(victim, player, 420, 1100);
+        }
+
+        // Optional heavy-hit weapon disarm (knock held weapon out of an opponent's hand).
+        if cfg.heavy_hit_disarm && can_affect_ai && !ragdoll && (hits_taken >= 3 || heavy_weapon) {
+            let opp_weapon = n.get_selected_ped_weapon(victim);
+            let opp_class = MeleeClass::classify(opp_weapon, n.is_weapon_melee(opp_weapon));
+            if opp_class != MeleeClass::Unarmed && self.next_rand_01() < 0.35 {
+                let dropped = n.make_ped_drop_weapon(victim);
+                if cfg.debug_log && dropped.is_valid() {
+                    host.log(
+                        LogLevel::Debug,
+                        &format!(
+                            "Disarmed opponent weapon 0x{opp_weapon:08X} on hit #{hits_taken}"
+                        ),
+                    );
+                }
+            }
         }
 
         // Progressive fight sweat on both fighters.
@@ -1326,10 +1781,8 @@ impl CombatEngine {
                 let zone_idx = (hits_taken as usize) % DAMAGE_PACK_BODY_ZONES.len();
                 let mult = ((0.25 + 0.12 * hits_taken as f32) * intensity).clamp(0.2, 1.4);
                 n.apply_ped_damage_pack(victim, DAMAGE_PACK_BODY_ZONES[zone_idx], 0.0, mult);
-                // On blade strikes, layer an extra slash/blood mark on the torso/arm zone so
-                // knife/machete hits visibly bloody clothing from the first slash.
                 if weapon_class.is_blade() {
-                    let slash_idx = (hits_taken as usize + 1) % 4; // Upper/LowerTorso + Left/RightArm
+                    let slash_idx = (hits_taken as usize + 1) % 4;
                     let slash_mult =
                         ((0.45 + 0.15 * hits_taken as f32) * intensity).clamp(0.35, 1.6);
                     n.apply_ped_damage_pack(
@@ -1342,17 +1795,26 @@ impl CombatEngine {
             }
         }
 
-        // Experimental bone-attached bleeding effect on severe facial trauma or blade cuts.
+        // Multi-severity bone-attached bleeding effect (`variant` 0..5 verified in binary).
         if cfg.bone_bleeding
             && (weapon_class.is_blade() || hits_taken >= 4)
             && let Some(opp) = self.opponents.get_mut(&victim)
         {
             let next_bleed = (opp.bleed_intensity + 0.22 * cfg.blood_intensity).min(1.0);
-            if opp.bleed_intensity <= 0.0 {
+            if opp.bleed_intensity <= 0.0 || (ko && weapon_class.is_blade()) {
                 let target_bone = if head_hit { BONE_HEAD } else { BONE_SPINE3 };
+                let variant = if ko && weapon_class.is_blade() {
+                    5 // severe arterial bleedout on fatal blade strike
+                } else if matches!(weapon_class, MeleeClass::HeavyBlade) {
+                    3
+                } else if matches!(weapon_class, MeleeClass::LightBlade) {
+                    2
+                } else {
+                    1
+                };
                 n.set_bleeding_wound_effect(
                     victim,
-                    0,
+                    variant,
                     target_bone,
                     Vec3::new(0.0, 0.05, 0.0),
                     Vec3::new(0.0, 1.0, 0.0),
@@ -1416,13 +1878,15 @@ impl CombatEngine {
                     (combat_attr::PREFER_MELEE, true),
                     (combat_attr::ALLOW_PICKUP_BETTER_WEAPONS, false),
                     (combat_attr::DISABLE_FLEE_FROM_MELEE_ARMED, true),
+                    (combat_attr::INTIMIDATED_WHEN_DISARMED, false),
                 ];
-                let float_plan: &[u32] = &[
-                    combat_float::WEAPON_PICKUP_CHANCE,
-                    combat_float::ESCALATE_MELEE_WHEN_ATTACKED,
-                    combat_float::ESCALATE_MELEE_WHEN_LOSING,
-                    combat_float::ESCALATE_WHEN_ALLY_DOWNED,
-                    combat_float::ESCALATE_NON_BLADE_VS_UNARMED,
+                let float_plan: &[(u32, f32)] = &[
+                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
+                    (combat_float::WEAPON_PICKUP_CHANCE, 0.0),
+                    (combat_float::ESCALATE_MELEE_WHEN_ATTACKED, 0.0),
+                    (combat_float::ESCALATE_MELEE_WHEN_LOSING, 0.0),
+                    (combat_float::ESCALATE_WHEN_ALLY_DOWNED, 0.0),
+                    (combat_float::ESCALATE_NON_BLADE_VS_UNARMED, 0.0),
                 ];
                 let mut saved_attrs = Vec::with_capacity(attr_plan.len());
                 for &(attr, desired) in attr_plan {
@@ -1433,11 +1897,11 @@ impl CombatEngine {
                     }
                 }
                 let mut saved_floats = Vec::with_capacity(float_plan.len());
-                for &idx in float_plan {
+                for &(idx, desired) in float_plan {
                     if let Some(prev) = n.get_combat_float(h, idx) {
                         saved_floats.push((idx, prev));
                     }
-                    n.set_combat_float(h, idx, 0.0);
+                    n.set_combat_float(h, idx, desired);
                 }
                 opp.fair_saved = Some(SavedCombatTuning {
                     attrs: saved_attrs,
@@ -1453,8 +1917,53 @@ impl CombatEngine {
             }
         }
 
-        // Encourage active brawling tackles/grapples when Ground & Pound is enabled (vanilla
-        // combatbehaviour profiles set `PreferNotToTackle = true` on almost every NPC).
+        // Crowd Dogpile & Street Brawl Aggression (strictly non-spared ambient brawlers).
+        if cfg.crowd_brawl_aggression {
+            if opp.crowd_saved.is_none() {
+                let attr_plan: &[(u32, bool)] = &[
+                    (combat_attr::ALWAYS_FIGHT, true),
+                    (combat_attr::CAN_CHARGE, true),
+                    (combat_attr::DISABLE_FLEE_FROM_COMBAT, true),
+                    (combat_attr::QUIT_WHEN_TARGET_FLEES_FIGHT, false),
+                ];
+                let float_plan: &[(u32, f32)] = &[
+                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
+                    (combat_float::MIN_DISTANCE_TO_TARGET, 1.2),
+                    (combat_float::TRIGGER_CHARGE_TIME_NEAR, 0.75),
+                ];
+                let mut saved_attrs = Vec::with_capacity(attr_plan.len());
+                for &(attr, desired) in attr_plan {
+                    let prev = n.get_ped_combat_attribute(h, attr);
+                    saved_attrs.push((attr, prev));
+                    if prev != desired {
+                        n.set_ped_combat_attribute(h, attr, desired);
+                    }
+                }
+                let mut saved_floats = Vec::with_capacity(float_plan.len());
+                for &(idx, desired) in float_plan {
+                    if let Some(prev) = n.get_combat_float(h, idx) {
+                        saved_floats.push((idx, prev));
+                    }
+                    n.set_combat_float(h, idx, desired);
+                }
+                n.set_ped_flee_attributes(h, 0x7FF, false);
+                n.set_ped_combat_movement(h, 2); // CM_WillAdvance
+                n.set_ped_combat_range(h, 0); // CR_Near
+                opp.crowd_saved = Some(SavedCombatTuning {
+                    attrs: saved_attrs,
+                    floats: saved_floats,
+                });
+            }
+        } else if let Some(saved) = opp.crowd_saved.take() {
+            for (attr, val) in saved.attrs {
+                n.set_ped_combat_attribute(h, attr, val);
+            }
+            for (idx, val) in saved.floats {
+                n.set_combat_float(h, idx, val);
+            }
+        }
+
+        // Encourage active brawling tackles/grapples when Ground & Pound is enabled.
         if cfg.ground_pound_mode != GroundPoundMode::Off {
             if opp.grapple_saved.is_none() {
                 let plan: &[(u32, bool)] = &[
@@ -1478,7 +1987,7 @@ impl CombatEngine {
             }
         }
 
-        // Tougher Brawler AI profile tier.
+        // Tougher Brawler AI profile tier (11 verified 1.0.2.1 combatbehaviour profiles).
         if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla
             && opp.ai_tier_applied != cfg.brawler_ai_tier
         {
@@ -1488,11 +1997,36 @@ impl CombatEngine {
                 BrawlerAiTier::Bouncer => combat_profile::BOUNCER_STRONG,
                 BrawlerAiTier::GymBro => combat_profile::GYM_BRO,
                 BrawlerAiTier::BossFighter => combat_profile::BOSS_SHACKFIGHT,
+                BrawlerAiTier::GangHeavy => combat_profile::GANG_STRONG,
+                BrawlerAiTier::RelentlessAggro => combat_profile::AGGRO_STRONG,
+                BrawlerAiTier::HeavyBruiser => combat_profile::ST3_ENEMY_HEAVY,
+                BrawlerAiTier::BossRaina => combat_profile::BOSS_RAINA,
+                BrawlerAiTier::BossCokehead => combat_profile::BOSS_COKEHEAD,
+                BrawlerAiTier::Tactical => combat_profile::POLICE_TACTICAL,
+                BrawlerAiTier::Military => combat_profile::MILITARY,
             };
             if profile != 0 {
                 n.set_ped_combat_info(h, profile);
                 opp.ai_tier_applied = cfg.brawler_ai_tier;
             }
+        }
+
+        // 3-Ring AI Melee Attack Cadence (`SET_PED_MELEE_ATTACK_TIMER`).
+        if cfg.ai_attack_cadence != opp.cadence_applied {
+            match cfg.ai_attack_cadence {
+                AiAttackCadence::Vanilla => Self::reset_attack_cadence(n, h),
+                AiAttackCadence::Aggressive => {
+                    n.set_ped_melee_attack_timer(h, 50.0, 650.0, melee_ring::PRIMARY);
+                    n.set_ped_melee_attack_timer(h, 120.0, 800.0, melee_ring::SECONDARY);
+                    n.set_ped_melee_attack_timer(h, 250.0, 1000.0, melee_ring::OUTER);
+                }
+                AiAttackCadence::Relentless => {
+                    n.set_ped_melee_attack_timer(h, 0.0, 280.0, melee_ring::PRIMARY);
+                    n.set_ped_melee_attack_timer(h, 50.0, 420.0, melee_ring::SECONDARY);
+                    n.set_ped_melee_attack_timer(h, 120.0, 650.0, melee_ring::OUTER);
+                }
+            }
+            opp.cadence_applied = cfg.ai_attack_cadence;
         }
 
         // Second Wind KO wake-up recovery (`KnockedOutWakeUpCount`).
@@ -1523,7 +2057,6 @@ impl CombatEngine {
             return;
         }
 
-        // Never weaken melee against spared story peds or animals outside training mode.
         let target_spared = !cfg.training_mode
             && melee_target.is_valid()
             && self
@@ -1568,10 +2101,8 @@ impl CombatEngine {
                 || n.is_ped_ragdoll(melee_target)
                 || n.is_entity_dead(melee_target));
 
-        // 0. Prevent 1-shot scripted killers (environmental slams, stealth kills, non-blade
-        //    executions) during early hits while leaving normal `KNOCKOUT` / `KNOCKOUT_MELEE`
-        //    branches open so melee combos never stall or pause mid-fight (early KOs are
-        //    prevented smoothly by the HP floor in `on_melee_hit`).
+        // 0. Prevent 1-shot scripted killers during early hits while leaving normal melee combos
+        //    open (early KOs are prevented smoothly by the HP floor in `on_melee_hit`).
         let weapon_guarded = match weapon_class {
             MeleeClass::Unarmed | MeleeClass::Knuckles => true,
             MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
@@ -1590,7 +2121,9 @@ impl CombatEngine {
             let low_hp =
                 target_info.is_some_and(|o| (o.last_hp as f32) <= (o.max_hp as f32) * 0.25);
             if target_hits < cfg.min_hits_before_ko && !low_hp {
-                desired.push(adf::KNOCKOUT_ENVIRONMENTAL);
+                if !cfg.hyper_env_brawling {
+                    desired.push(adf::KNOCKOUT_ENVIRONMENTAL);
+                }
                 desired.push(adf::STEALTH_KILL);
                 if !weapon_class.is_blade() {
                     desired.push(adf::EXECUTION_KILL);
@@ -1659,6 +2192,25 @@ impl CombatEngine {
             |f| n.set_melee_action_disable_flag(player, f),
             |f| n.clear_melee_action_disable_flag(player, f),
         );
+
+        // 6. Hyper-Environmental Brawling: explicitly clear ambient environmental locks on player
+        //    during active melee exchanges against non-spared opponents.
+        if cfg.hyper_env_brawling
+            && !target_spared
+            && (melee_target.is_valid() || n.is_ped_in_melee_combat(player))
+        {
+            for bit in [
+                adf::KNOCKOUT_ENVIRONMENTAL,
+                adf::ENVIRONMENTAL_ATTACK,
+                adf::ENVIRONMENTAL_WALL,
+                adf::ENVIRONMENTAL_KICK,
+                adf::ENVIRONMENTAL_THROW,
+                adf::ENVIRONMENTAL_TARGET,
+                adf::VEHICLE_TARGET,
+            ] {
+                n.clear_melee_action_disable_flag(player, bit);
+            }
+        }
     }
 
     fn prune_opponents(&mut self, n: TitleNatives, now_ms: u32) {
@@ -1713,13 +2265,11 @@ mod tests {
     fn hitstop_yields_to_external_slowmo_without_clobbering() {
         let cfg = Settings::default();
         let mut hs = HitStopState::default();
-        // External slow-mo active -> refuses to start.
         assert!(!hs.can_trigger(1000, cfg, 0.25));
         assert!(hs.can_trigger(1000, cfg, 1.0));
         let applied = hs.start(1000, cfg, 1.0, 1.0);
         assert!((applied - cfg.hitstop_time_scale).abs() < 1e-4);
         assert_eq!(hs.poll(1020, applied), HitStopPoll::Active);
-        // External mod takes over -> yields instead of restoring 1.0.
         assert_eq!(hs.poll(1030, 0.40), HitStopPoll::YieldedExternally);
         assert!(!hs.active);
     }
@@ -1734,7 +2284,6 @@ mod tests {
         let mut hs = HitStopState::default();
         let applied = hs.start(5000, cfg, 1.0, 1.0);
         assert_eq!(hs.poll(5049, applied), HitStopPoll::Active);
-        // First transition eases through midpoint (0.65) to avoid sudden temporal flicker.
         assert_eq!(hs.poll(5050, applied), HitStopPoll::Step(0.65));
         assert!(hs.active);
         assert_eq!(hs.poll(5065, 0.65), HitStopPoll::Active);
@@ -1764,15 +2313,47 @@ mod tests {
     }
 
     #[test]
+    fn pcf_ownership_snapshots_and_restores_exact_originals() {
+        let fake = std::cell::RefCell::new(HashMap::from([(94u32, false), (497u32, true)]));
+        let mut po = PcfOwnership::default();
+
+        po.sync_desired(
+            &[(94, true), (497, true), (135, true)],
+            |f| *fake.borrow().get(&f).unwrap_or(&false),
+            |f, v| {
+                fake.borrow_mut().insert(f, v);
+            },
+        );
+        assert!(fake.borrow()[&94]);
+        assert!(fake.borrow()[&497]);
+        assert!(fake.borrow()[&135]);
+
+        // Removing 94 and 497 restores 94->false and keeps 497->true (its exact original!).
+        po.sync_desired(
+            &[(135, true)],
+            |f| *fake.borrow().get(&f).unwrap_or(&false),
+            |f, v| {
+                fake.borrow_mut().insert(f, v);
+            },
+        );
+        assert!(!fake.borrow()[&94]);
+        assert!(fake.borrow()[&497]);
+        assert!(fake.borrow()[&135]);
+
+        po.restore_all(|f, v| {
+            fake.borrow_mut().insert(f, v);
+        });
+        assert!(!fake.borrow()[&135]);
+    }
+
+    #[test]
     fn ground_pound_modes_respect_cap_release_and_watchdog() {
         let victim = EntityHandle { lo: 1, hi: 2 };
         let mut gp = GroundPoundTracker::default();
         gp.enter(victim, 1000);
 
-        // Off mode never protects.
         assert!(!gp.should_protect(GroundPoundMode::Off, 5, 1100));
 
-        // Extended mode protects & holds release up to cap then stops.
         assert!(gp.should_protect(GroundPoundMode::Extended, 2, 1100));
         assert!(gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1100));
         gp.on_hit(1200);
@@ -1781,7 +2362,6 @@ mod tests {
         assert!(!gp.should_protect(GroundPoundMode::Extended, 2, 1450));
         assert!(!gp.should_hold_release_flag(GroundPoundMode::Extended, 2, 1450));
 
-        // Infinite mode ignores hit cap, holds release flag, respects cancel & 6s watchdog.
         assert!(gp.should_protect(GroundPoundMode::Infinite, 2, 3000));
         assert!(gp.should_hold_release_flag(GroundPoundMode::Infinite, 2, 3000));
         assert!(!gp.should_protect(GroundPoundMode::Infinite, 2, 8000));

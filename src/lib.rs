@@ -18,7 +18,8 @@ use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use crate::combat::CombatEngine;
 use crate::config::{
-    BrawlerAiTier, CombatStyleMode, GroundPoundMode, INI_FILENAME, IniSync, PollResult, Settings,
+    AiAttackCadence, BrawlerAiTier, CombatStyleMode, GroundPoundMode, INI_FILENAME, IniSync,
+    PlayerStylePreset, PollResult, Settings,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -44,8 +45,16 @@ struct ConfigIds {
     hitstop_time_scale: Option<ConfigId>,
     hitstop_cooldown_ms: Option<ConfigId>,
     controller_rumble: Option<ConfigId>,
+    camera_impact_shake: Option<ConfigId>,
+    brawl_vocals: Option<ConfigId>,
     knock_off_props: Option<ConfigId>,
+    dishevel_hair: Option<ConfigId>,
     fight_sweat: Option<ConfigId>,
+
+    rocked_stagger: Option<ConfigId>,
+    euphoria_stumbles: Option<ConfigId>,
+    execution_windows: Option<ConfigId>,
+    heavy_hit_disarm: Option<ConfigId>,
 
     facial_injuries: Option<ConfigId>,
     blood_intensity: Option<ConfigId>,
@@ -56,13 +65,19 @@ struct ConfigIds {
     ground_pound_mode: Option<ConfigId>,
     ground_pound_hits: Option<ConfigId>,
     longer_knockdowns_ms: Option<ConfigId>,
+    grapple_assist: Option<ConfigId>,
+    hyper_env_brawling: Option<ConfigId>,
 
     prolonged_blade_fights: Option<ConfigId>,
     prevent_auto_disarm: Option<ConfigId>,
     combat_style_mode: Option<ConfigId>,
+    player_style_preset: Option<ConfigId>,
+    force_combat_stance: Option<ConfigId>,
 
     fair_fistfights: Option<ConfigId>,
     brawler_ai_tier: Option<ConfigId>,
+    ai_attack_cadence: Option<ConfigId>,
+    crowd_brawl_aggression: Option<ConfigId>,
     ai_melee_damage_scale: Option<ConfigId>,
     second_wind_wakeups: Option<ConfigId>,
     groggy_when_hurt: Option<ConfigId>,
@@ -154,8 +169,16 @@ impl BrutalCombatMod {
             hitstop_time_scale: f(ids.hitstop_time_scale, d.hitstop_time_scale),
             hitstop_cooldown_ms: i(ids.hitstop_cooldown_ms, d.hitstop_cooldown_ms),
             controller_rumble: b(ids.controller_rumble, d.controller_rumble),
+            camera_impact_shake: b(ids.camera_impact_shake, d.camera_impact_shake),
+            brawl_vocals: b(ids.brawl_vocals, d.brawl_vocals),
             knock_off_props: b(ids.knock_off_props, d.knock_off_props),
+            dishevel_hair: b(ids.dishevel_hair, d.dishevel_hair),
             fight_sweat: b(ids.fight_sweat, d.fight_sweat),
+
+            rocked_stagger: b(ids.rocked_stagger, d.rocked_stagger),
+            euphoria_stumbles: b(ids.euphoria_stumbles, d.euphoria_stumbles),
+            execution_windows: b(ids.execution_windows, d.execution_windows),
+            heavy_hit_disarm: b(ids.heavy_hit_disarm, d.heavy_hit_disarm),
 
             facial_injuries: b(ids.facial_injuries, d.facial_injuries),
             blood_intensity: f(ids.blood_intensity, d.blood_intensity),
@@ -169,6 +192,8 @@ impl BrutalCombatMod {
             )),
             ground_pound_hits: i(ids.ground_pound_hits, d.ground_pound_hits),
             longer_knockdowns_ms: i(ids.longer_knockdowns_ms, d.longer_knockdowns_ms),
+            grapple_assist: b(ids.grapple_assist, d.grapple_assist),
+            hyper_env_brawling: b(ids.hyper_env_brawling, d.hyper_env_brawling),
 
             prolonged_blade_fights: b(ids.prolonged_blade_fights, d.prolonged_blade_fights),
             prevent_auto_disarm: b(ids.prevent_auto_disarm, d.prevent_auto_disarm),
@@ -176,12 +201,22 @@ impl BrutalCombatMod {
                 ids.combat_style_mode,
                 d.combat_style_mode as u32,
             )),
+            player_style_preset: PlayerStylePreset::from_u32(c(
+                ids.player_style_preset,
+                d.player_style_preset as u32,
+            )),
+            force_combat_stance: b(ids.force_combat_stance, d.force_combat_stance),
 
             fair_fistfights: b(ids.fair_fistfights, d.fair_fistfights),
             brawler_ai_tier: BrawlerAiTier::from_u32(c(
                 ids.brawler_ai_tier,
                 d.brawler_ai_tier as u32,
             )),
+            ai_attack_cadence: AiAttackCadence::from_u32(c(
+                ids.ai_attack_cadence,
+                d.ai_attack_cadence as u32,
+            )),
+            crowd_brawl_aggression: b(ids.crowd_brawl_aggression, d.crowd_brawl_aggression),
             ai_melee_damage_scale: f(ids.ai_melee_damage_scale, d.ai_melee_damage_scale),
             second_wind_wakeups: i(ids.second_wind_wakeups, d.second_wind_wakeups),
             groggy_when_hurt: b(ids.groggy_when_hurt, d.groggy_when_hurt),
@@ -244,8 +279,16 @@ impl BrutalCombatMod {
         sf(ids.hitstop_time_scale, s.hitstop_time_scale);
         si(ids.hitstop_cooldown_ms, s.hitstop_cooldown_ms);
         sb(ids.controller_rumble, s.controller_rumble);
+        sb(ids.camera_impact_shake, s.camera_impact_shake);
+        sb(ids.brawl_vocals, s.brawl_vocals);
         sb(ids.knock_off_props, s.knock_off_props);
+        sb(ids.dishevel_hair, s.dishevel_hair);
         sb(ids.fight_sweat, s.fight_sweat);
+
+        sb(ids.rocked_stagger, s.rocked_stagger);
+        sb(ids.euphoria_stumbles, s.euphoria_stumbles);
+        sb(ids.execution_windows, s.execution_windows);
+        sb(ids.heavy_hit_disarm, s.heavy_hit_disarm);
 
         sb(ids.facial_injuries, s.facial_injuries);
         sf(ids.blood_intensity, s.blood_intensity);
@@ -256,13 +299,19 @@ impl BrutalCombatMod {
         sc(ids.ground_pound_mode, s.ground_pound_mode as u32);
         si(ids.ground_pound_hits, s.ground_pound_hits);
         si(ids.longer_knockdowns_ms, s.longer_knockdowns_ms);
+        sb(ids.grapple_assist, s.grapple_assist);
+        sb(ids.hyper_env_brawling, s.hyper_env_brawling);
 
         sb(ids.prolonged_blade_fights, s.prolonged_blade_fights);
         sb(ids.prevent_auto_disarm, s.prevent_auto_disarm);
         sc(ids.combat_style_mode, s.combat_style_mode as u32);
+        sc(ids.player_style_preset, s.player_style_preset as u32);
+        sb(ids.force_combat_stance, s.force_combat_stance);
 
         sb(ids.fair_fistfights, s.fair_fistfights);
         sc(ids.brawler_ai_tier, s.brawler_ai_tier as u32);
+        sc(ids.ai_attack_cadence, s.ai_attack_cadence as u32);
+        sb(ids.crowd_brawl_aggression, s.crowd_brawl_aggression);
         sf(ids.ai_melee_damage_scale, s.ai_melee_damage_scale);
         si(ids.second_wind_wakeups, s.second_wind_wakeups);
         sb(ids.groggy_when_hurt, s.groggy_when_hurt);
@@ -272,9 +321,6 @@ impl BrutalCombatMod {
     }
 
     fn sync_settings(&self, st: &mut RuntimeState, now: Instant) {
-        // One-time startup sync: if an existing brutal_combat.ini has non-default edits while
-        // PengVIn Mod Settings is still at defaults, honor the INI; otherwise PengVIn Mod Settings
-        // wins and updates the INI.
         if !st.host_synced_once {
             st.host_synced_once = true;
             let host_s = self.read_from_host();
@@ -305,14 +351,12 @@ impl BrutalCombatMod {
             return;
         }
 
-        // Check if the user changed any setting live in PengVIn Mod Settings.
         let host_s = self.read_from_host();
         if !host_s.approx_eq(st.settings) {
             st.settings = host_s;
             st.ini_dirty = true;
         }
 
-        // Poll disk for hand-edited INI changes every 1s.
         let should_poll = st
             .last_ini_poll
             .is_none_or(|t| now.duration_since(t) >= INI_POLL_INTERVAL);
@@ -479,7 +523,7 @@ impl NativeMod for BrutalCombatMod {
             scale_blunt_weapons: cfg.register_bool(
                 "scale_blunt_weapons",
                 "Scale Blunt Weapons",
-                "Apply progressive melee scaling to bats, batons, crowbars, hammers, and pool cues.",
+                "Apply progressive melee scaling to bats, batons, crowbars, hammers, pipes, wrenches, sledges, and shovels.",
                 d.scale_blunt_weapons,
                 None,
                 0,
@@ -493,7 +537,7 @@ impl NativeMod for BrutalCombatMod {
                 0,
             ),
 
-            // Hit-Stop & Physical Impact
+            // Hit-Stop, Physical Impact & Feedback Juice
             hitstop_enabled: cfg.register_bool(
                 "hitstop_enabled",
                 "Impactful Hit-Stop",
@@ -543,6 +587,22 @@ impl NativeMod for BrutalCombatMod {
                 None,
                 0,
             ),
+            camera_impact_shake: cfg.register_bool(
+                "camera_impact_shake",
+                "Camera Impact Shake",
+                "Add subtle gameplay camera jolt on heavy blows, head hits, and knockouts.",
+                d.camera_impact_shake,
+                None,
+                0,
+            ),
+            brawl_vocals: cfg.register_bool(
+                "brawl_vocals",
+                "Brawl Taunts & Pain Vocals",
+                "Enable lively melee banter/victory lines and scaled pain grunts on heavy hits.",
+                d.brawl_vocals,
+                None,
+                0,
+            ),
             knock_off_props: cfg.register_bool(
                 "knock_off_props",
                 "Knock Off Hats & Glasses",
@@ -551,11 +611,53 @@ impl NativeMod for BrutalCombatMod {
                 None,
                 0,
             ),
+            dishevel_hair: cfg.register_bool(
+                "dishevel_hair",
+                "Dishevel Hair on Heavy Hits",
+                "Heavy head blows and knockdowns visibly tousle an opponent's hair.",
+                d.dishevel_hair,
+                None,
+                0,
+            ),
             fight_sweat: cfg.register_bool(
                 "fight_sweat",
                 "Progressive Fight Sweat",
                 "Fighters build up visible sweat as an extended brawl goes on.",
                 d.fight_sweat,
+                None,
+                0,
+            ),
+
+            // Euphoria Physics, Rocked Guard-Break & Disarms
+            rocked_stagger: cfg.register_bool(
+                "rocked_stagger",
+                "Rocked Stagger & Guard-Break",
+                "Stacked head hits rock opponents with decaying Euphoria sway while opening their guard and stopping sidesteps.",
+                d.rocked_stagger,
+                None,
+                0,
+            ),
+            euphoria_stumbles: cfg.register_bool(
+                "euphoria_stumbles",
+                "Heavy-Hit Euphoria Stumbles",
+                "Heavy strikes on rocked or low-health opponents trigger active Euphoria off-balance stumbles.",
+                d.euphoria_stumbles,
+                None,
+                0,
+            ),
+            execution_windows: cfg.register_bool(
+                "execution_windows",
+                "Execution Vulnerability Windows",
+                "Rocked or critically hurt opponents become vulnerable to melee execution finishers.",
+                d.execution_windows,
+                None,
+                0,
+            ),
+            heavy_hit_disarm: cfg.register_bool(
+                "heavy_hit_disarm",
+                "Heavy-Hit Weapon Disarm",
+                "Heavy strikes have a chance to knock held melee weapons or guns out of an opponent's hands.",
+                d.heavy_hit_disarm,
                 None,
                 0,
             ),
@@ -583,7 +685,7 @@ impl NativeMod for BrutalCombatMod {
             bone_bleeding: cfg.register_bool(
                 "bone_bleeding",
                 "Bone-Attached Bleeding (Experimental)",
-                "Attach progressive bleeding wound effects to head or torso on severe hits and blade cuts.",
+                "Attach multi-severity bleeding wound effects to head or torso on severe hits and blade slashes.",
                 d.bone_bleeding,
                 None,
                 0,
@@ -597,11 +699,11 @@ impl NativeMod for BrutalCombatMod {
                 0,
             ),
 
-            // Ground Combat
+            // Ground & Environmental Combat
             ground_stabs: cfg.register_bool(
                 "ground_stabs",
                 "Ground-Stabs Instead of Stomping",
-                "Swap stomps on downed or dead NPCs into ground-stab/chop animations when holding a blade.",
+                "Swap stomps on downed or dead NPCs into ground-stab/chop animations when holding any blade.",
                 d.ground_stabs,
                 None,
                 0,
@@ -609,7 +711,7 @@ impl NativeMod for BrutalCombatMod {
             ground_pound_mode: cfg.register_choice(
                 "ground_pound_mode",
                 "Continuing Ground-and-Pound",
-                "Keep mounted ground-and-pound going for extra hits or until you press release (B / Space / Esc).",
+                "Keep mounted ground-and-pound going for extra hits or until you press release (B / Space / C / Esc).",
                 &GroundPoundMode::LABELS,
                 d.ground_pound_mode as u32,
                 None,
@@ -637,8 +739,24 @@ impl NativeMod for BrutalCombatMod {
                 None,
                 0,
             ),
+            grapple_assist: cfg.register_bool(
+                "grapple_assist",
+                "Grapple Assist (G / LB + Y)",
+                "Press G (keyboard) or LB + Y (gamepad) near an opponent to initiate a direct melee grapple.",
+                d.grapple_assist,
+                None,
+                0,
+            ),
+            hyper_env_brawling: cfg.register_bool(
+                "hyper_env_brawling",
+                "Hyper-Environmental Brawling",
+                "Unlock environmental melee slams and expand wall, counter, ledge, vehicle, and prop detection ranges.",
+                d.hyper_env_brawling,
+                None,
+                0,
+            ),
 
-            // Melee Weapon Fights & Fighting Styles
+            // Melee Weapon Fights & Player Fighting Styles
             prolonged_blade_fights: cfg.register_bool(
                 "prolonged_blade_fights",
                 "Prolonged Blade Fights",
@@ -664,8 +782,25 @@ impl NativeMod for BrutalCombatMod {
                 None,
                 0,
             ),
+            player_style_preset: cfg.register_choice(
+                "player_style_preset",
+                "Player Fighting Style Preset",
+                "Apply a built-in melee skill tier or stance (including Gym Bro and Boss Brawler) to the player.",
+                &PlayerStylePreset::LABELS,
+                d.player_style_preset as u32,
+                None,
+                0,
+            ),
+            force_combat_stance: cfg.register_bool(
+                "force_combat_stance",
+                "Force Ready Combat Stance",
+                "Keep the player locked in a ready fighting stance throughout active melee encounters.",
+                d.force_combat_stance,
+                None,
+                0,
+            ),
 
-            // Opponent AI & Stamina
+            // Opponent AI, Crowd Chaos & Stamina
             fair_fistfights: cfg.register_bool(
                 "fair_fistfights",
                 "Fair Fistfights & Anti-Flee",
@@ -680,6 +815,23 @@ impl NativeMod for BrutalCombatMod {
                 "Upgrade engaged street brawlers to tougher built-in melee combat personalities.",
                 &BrawlerAiTier::LABELS,
                 d.brawler_ai_tier as u32,
+                None,
+                0,
+            ),
+            ai_attack_cadence: cfg.register_choice(
+                "ai_attack_cadence",
+                "Opponent Attack Cadence",
+                "Tighten AI melee attack timers across all 3 engagement rings for faster, more aggressive enemies.",
+                &AiAttackCadence::LABELS,
+                d.ai_attack_cadence as u32,
+                None,
+                0,
+            ),
+            crowd_brawl_aggression: cfg.register_bool(
+                "crowd_brawl_aggression",
+                "Crowd Brawl Aggression",
+                "Nearby allies jump into brawls, advance aggressively, and stop politely waiting 1-on-1.",
+                d.crowd_brawl_aggression,
                 None,
                 0,
             ),
@@ -728,14 +880,13 @@ impl NativeMod for BrutalCombatMod {
             debug_log: cfg.register_bool(
                 "debug_log",
                 "Verbose Debug Logging",
-                "Log hit counts, weapon classes, execution checks, and grapple action hashes to the mod log.",
+                "Log hit counts, weapon classes, execution checks, and grapple posture hashes to the mod log.",
                 d.debug_log,
                 None,
                 0,
             ),
         };
 
-        // Action buttons for live fighting-style sampling.
         let _ = cfg.register_button(
             "copy_target_style",
             "Copy Opponent Fighting Style",
