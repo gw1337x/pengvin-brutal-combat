@@ -52,6 +52,12 @@ struct ConfigIds {
     fight_sweat: Option<ConfigId>,
 
     rocked_stagger: Option<ConfigId>,
+    concussion_pulse: Option<ConfigId>,
+    extended_reach: Option<ConfigId>,
+    ruthless_bosses: Option<ConfigId>,
+    sweaty_hair: Option<ConfigId>,
+    makeup_wear: Option<ConfigId>,
+    special_moves: Option<ConfigId>,
     euphoria_stumbles: Option<ConfigId>,
     execution_windows: Option<ConfigId>,
     heavy_hit_disarm: Option<ConfigId>,
@@ -177,6 +183,12 @@ impl BrutalCombatMod {
             fight_sweat: b(ids.fight_sweat, d.fight_sweat),
 
             rocked_stagger: b(ids.rocked_stagger, d.rocked_stagger),
+            concussion_pulse: b(ids.concussion_pulse, d.concussion_pulse),
+            extended_reach: b(ids.extended_reach, d.extended_reach),
+            ruthless_bosses: b(ids.ruthless_bosses, d.ruthless_bosses),
+            sweaty_hair: b(ids.sweaty_hair, d.sweaty_hair),
+            makeup_wear: b(ids.makeup_wear, d.makeup_wear),
+            special_moves: b(ids.special_moves, d.special_moves),
             euphoria_stumbles: b(ids.euphoria_stumbles, d.euphoria_stumbles),
             execution_windows: b(ids.execution_windows, d.execution_windows),
             heavy_hit_disarm: b(ids.heavy_hit_disarm, d.heavy_hit_disarm),
@@ -291,6 +303,12 @@ impl BrutalCombatMod {
         sb(ids.fight_sweat, s.fight_sweat);
 
         sb(ids.rocked_stagger, s.rocked_stagger);
+        sb(ids.concussion_pulse, s.concussion_pulse);
+        sb(ids.extended_reach, s.extended_reach);
+        sb(ids.ruthless_bosses, s.ruthless_bosses);
+        sb(ids.sweaty_hair, s.sweaty_hair);
+        sb(ids.makeup_wear, s.makeup_wear);
+        sb(ids.special_moves, s.special_moves);
         sb(ids.euphoria_stumbles, s.euphoria_stumbles);
         sb(ids.execution_windows, s.execution_windows);
         sb(ids.heavy_hit_disarm, s.heavy_hit_disarm);
@@ -639,6 +657,12 @@ impl NativeMod for BrutalCombatMod {
             ),
 
             // Guard-Break, Euphoria Stumbles & Disarms
+            concussion_pulse: cfg.register_bool("concussion_pulse", "Concussion Pulse", "Briefly distort the view after two melee head hits to the player. Yields to active visual effects.", d.concussion_pulse, None, 0),
+            extended_reach: cfg.register_bool("extended_reach", "Extended Melee Reach", "Extend player lock-on and strike initiation while fighting on foot. Leaves scripted ranges alone.", d.extended_reach, None, 0),
+            ruthless_bosses: cfg.register_bool("ruthless_bosses", "Ruthless Bosses", "Let boss and Relentless Aggro opponents finish downed targets during fights.", d.ruthless_bosses, None, 0),
+            sweaty_hair: cfg.register_bool("sweaty_hair", "Sweaty Hair", "With Fight Sweat on, wet hair progressively during extended fights.", d.sweaty_hair, None, 0),
+            makeup_wear: cfg.register_bool("makeup_wear", "Player Makeup Wear", "Head blows can wear down the player’s makeup. This cosmetic change can persist after combat.", d.makeup_wear, None, 0),
+            special_moves: cfg.register_bool("special_moves", "Experimental Brawl Moves", "Press H in unarmed melee for a wall slam in a grapple, or a ledge kick, shove or object slap standing. Requires suitable surroundings.", d.special_moves, None, 0),
             rocked_stagger: cfg.register_bool(
                 "rocked_stagger",
                 "Rocked Guard-Break",
@@ -839,7 +863,7 @@ impl NativeMod for BrutalCombatMod {
             ai_attack_cadence: cfg.register_choice(
                 "ai_attack_cadence",
                 "Opponent Attack Cadence",
-                "Tighten AI melee attack timers across all 3 engagement rings for faster, more aggressive enemies.",
+                "Tighten AI melee attack timers across the active, pending, charging and support rings for faster, more aggressive enemies.",
                 &AiAttackCadence::LABELS,
                 d.ai_attack_cadence as u32,
                 None,
@@ -848,7 +872,7 @@ impl NativeMod for BrutalCombatMod {
             crowd_brawl_aggression: cfg.register_bool(
                 "crowd_brawl_aggression",
                 "Crowd Brawl Aggression",
-                "Nearby allies jump into brawls, advance aggressively, and stop politely waiting 1-on-1.",
+                "Engaged brawlers close in and bypass the melee queue to attack together.",
                 d.crowd_brawl_aggression,
                 None,
                 0,

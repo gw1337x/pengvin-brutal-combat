@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pengvin_mod::input::{
-    PAD_B, PAD_LEFT_SHOULDER, PAD_Y, VK_BACK, VK_C, VK_ESCAPE, VK_G, VK_SPACE,
+    PAD_B, PAD_LEFT_SHOULDER, PAD_Y, VK_BACK, VK_C, VK_ESCAPE, VK_G, VK_H, VK_SPACE,
 };
 use pengvin_mod::{Host, LogLevel};
 
@@ -15,12 +15,12 @@ use crate::config::{
     AiAttackCadence, BrawlerAiTier, CombatStyleMode, GroundPoundMode, PlayerStylePreset, Settings,
 };
 use crate::natives::{
-    BONE_HEAD, BONE_L_FOOT, BONE_R_FOOT, BONE_SPINE3, BRAWLING_STYLE_BOSS, DAMAGE_PACK_BODY_ZONES,
-    DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard, GroundStabTable,
-    GroundStrikePool, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader,
-    STOMP_ACTIONS, TitleNatives, Vec3, adf, cam_shake, combat_attr, combat_float, combat_profile,
-    grapple_posture, health_state, is_head_or_neck_bone, is_one_hand_blunt_tool, melee_ability,
-    melee_action_mask, melee_ring, pcf, rbf, speech_event,
+    BONE_HEAD, BONE_L_FOOT, BONE_R_FOOT, BONE_SPINE3, BRAWLING_STYLE_BOSS, BrawlMoves, Concussion,
+    DAMAGE_PACK_BODY_ZONES, DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard,
+    GroundStabTable, GroundStrikePool, HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass,
+    PedPoolReader, PlayerReach, STOMP_ACTIONS, TitleNatives, Vec3, adf, cam_shake, combat_attr,
+    combat_float, combat_profile, grapple_posture, health_state, is_head_or_neck_bone,
+    is_one_hand_blunt_tool, melee_ability, melee_action_mask, melee_ring, pcf, rbf, speech_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -477,6 +477,8 @@ struct TrackedOpponent {
     limb_broken: bool,
     wakeups_configured: i32,
     ai_tier_applied: BrawlerAiTier,
+    melee_only_owned: bool,
+    execute_owned: bool,
     cadence_applied: AiAttackCadence,
     fair_saved: Option<SavedCombatTuning>,
     crowd_saved: Option<SavedCombatTuning>,
@@ -495,6 +497,11 @@ pub struct CombatEngine {
     env_guard: EnvMeleeGuard,
     ground_stab_table: GroundStabTable,
     player: EntityHandle,
+    reach: PlayerReach,
+    concussion: Concussion,
+    moves: BrawlMoves,
+    move_down: bool,
+    last_move: u32,
     player_last_hp: i32,
     player_sweat: f32,
     player_flags: FlagOwnership,
@@ -528,6 +535,11 @@ impl CombatEngine {
             env_guard: EnvMeleeGuard::new(host),
             ground_stab_table: GroundStabTable::new(host),
             player: EntityHandle::ZERO,
+            reach: PlayerReach::default(),
+            concussion: Concussion::default(),
+            moves: BrawlMoves::default(),
+            move_down: false,
+            last_move: 0,
             player_last_hp: 0,
             player_sweat: 0.0,
             player_flags: FlagOwnership::default(),
@@ -631,6 +643,10 @@ impl CombatEngine {
     /// protagonist swap, and shutdown).
     pub fn restore_all(&mut self, host: Host) {
         let n = TitleNatives::new(host.natives());
+        self.concussion.tick(host, n, 0, false);
+        self.reach.sync(host, &self.pool, n, self.player, false);
+        self.player_last_hp = 0;
+        self.moves = BrawlMoves::default();
         self.restore_hitstop(n);
         self.player_scale.restore(n);
         self.stamina.restore(n);
@@ -728,10 +744,7 @@ impl CombatEngine {
                 n.set_ped_combat_attribute(h, attr, val);
             }
         }
-        if opp.cadence_applied != AiAttackCadence::Vanilla {
-            Self::reset_attack_cadence(n, h);
-            opp.cadence_applied = AiAttackCadence::Vanilla;
-        }
+        Self::release_brawl(n, opp);
         if opp.groggy_applied {
             n.fake_set_ped_loco_injured(h, false, 0.0);
             opp.groggy_applied = false;
@@ -742,9 +755,26 @@ impl CombatEngine {
         }
     }
 
+    fn release_brawl(n: TitleNatives, opp: &mut TrackedOpponent) {
+        let h = opp.handle;
+        if std::mem::take(&mut opp.melee_only_owned) {
+            n.set_melee_only(h, false);
+        }
+        if std::mem::take(&mut opp.execute_owned)
+            && n.get_ped_combat_attribute(h, combat_attr::CAN_EXECUTE_TARGET)
+        {
+            n.set_ped_combat_attribute(h, combat_attr::CAN_EXECUTE_TARGET, false);
+        }
+        if opp.cadence_applied != AiAttackCadence::Vanilla {
+            Self::reset_attack_cadence(n, h);
+            opp.cadence_applied = AiAttackCadence::Vanilla;
+        }
+    }
+
     fn reset_attack_cadence(n: TitleNatives, h: EntityHandle) {
         n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::PRIMARY);
         n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::SECONDARY);
+        n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::CHARGING);
         n.set_ped_melee_attack_timer(h, 0.0, 0.0, melee_ring::OUTER);
     }
 
@@ -758,7 +788,10 @@ impl CombatEngine {
     pub fn tick(&mut self, host: Host, cfg: Settings, player_ready: bool) {
         let n = TitleNatives::new(host.natives());
 
-        let any_active_state = self.player_scale.active
+        let any_active_state = self.reach.active()
+            || self.concussion.active()
+            || self.ground_stab_table.is_swapped()
+            || self.player_scale.active
             || self.hitstop.active
             || !self.player_flags.is_empty()
             || !self.opponents.is_empty()
@@ -807,6 +840,10 @@ impl CombatEngine {
 
         // 2. Skip combat intervention while driving/riding a vehicle (restoring melee scale).
         if n.is_ped_in_any_vehicle(player) {
+            self.reach.sync(host, &self.pool, n, player, false);
+            self.concussion.tick(host, n, now_ms, false);
+            self.clear_all_opponents(n);
+            self.player_last_hp = 0;
             self.player_scale.restore(n);
             self.player_flags
                 .clear_all(|f| n.clear_melee_action_disable_flag(player, f));
@@ -835,11 +872,55 @@ impl CombatEngine {
         let is_grappling = n.get_ped_is_grappling(player);
         let active_action = self.pool.active_melee_action(host, player);
 
+        self.reach.sync(
+            host,
+            &self.pool,
+            n,
+            player,
+            cfg.extended_reach
+                && weapon_class != MeleeClass::None
+                && (in_melee || is_grappling || melee_target.is_valid()),
+        );
+        self.concussion.tick(host, n, now_ms, cfg.concussion_pulse);
+        if cfg.special_moves {
+            let input = host.input();
+            let pressed = input.is_key_down(VK_H);
+            if self.moves.scan(host, &self.ground_stab_table).is_some()
+                && pressed
+                && !self.move_down
+                && !input.is_key_down(pengvin_mod::input::VK_SHIFT)
+                && !input.is_key_down(pengvin_mod::input::VK_CONTROL)
+                && now_ms.wrapping_sub(self.last_move) >= 1200
+                && weapon_class == MeleeClass::Unarmed
+                && (in_melee || is_grappling)
+                && n.does_entity_exist(melee_target)
+                && !n.is_ped_a_player(melee_target)
+                && n.is_ped_human(melee_target)
+                && !n.is_entity_dead(melee_target)
+                && !n.is_ped_ragdoll(melee_target)
+                && !n.is_incapacitated(player)
+                && !n.is_ped_ragdoll(player)
+                && !(cfg.spare_story_peds && n.is_entity_a_mission_entity(melee_target))
+                && let Some(action) = self
+                    .moves
+                    .choose(host, &self.ground_stab_table, is_grappling)
+            {
+                self.last_move = now_ms;
+                let accepted = n.try_special_move(player, action);
+                if cfg.debug_log {
+                    host.log(
+                        LogLevel::Debug,
+                        &format!("Brawl move {action:08x} accepted={accepted}"),
+                    );
+                }
+            }
+            self.move_down = pressed;
+        }
         // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
         self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
 
         // 6. Training mode: compensate non-fatal melee damage taken by the player.
-        self.update_player_training(n, player, cfg);
+        self.update_player_training(host, n, player, cfg, now_ms);
 
         // 7. Refresh nearby opponent candidates (melee target + periodic bounded PedPool scan).
         let Some(player_pos) = n.get_entity_coords(player, true) else {
@@ -1069,9 +1150,38 @@ impl CombatEngine {
         }
     }
 
-    fn update_player_training(&mut self, n: TitleNatives, player: EntityHandle, cfg: Settings) {
+    fn update_player_training(
+        &mut self,
+        host: Host,
+        n: TitleNatives,
+        player: EntityHandle,
+        cfg: Settings,
+        now_ms: u32,
+    ) {
         let cur_hp = n.get_entity_health(player);
         let max_hp = n.get_entity_max_health(player).max(100);
+        if (cfg.concussion_pulse || cfg.makeup_wear)
+            && cur_hp > 0
+            && cur_hp < self.player_last_hp
+            && n.get_ped_last_damage_bone(player)
+                .is_some_and(is_head_or_neck_bone)
+            && self.opponents.keys().any(|&h| {
+                n.does_entity_exist(h)
+                    && n.has_entity_been_damaged_by_with_type(
+                        player,
+                        h,
+                        DAMAGE_TYPE_MELEE as i32,
+                        250,
+                    )
+            })
+        {
+            if cfg.concussion_pulse {
+                self.concussion.hit(host, n, now_ms);
+            }
+            if cfg.makeup_wear {
+                n.wear_makeup(host, player);
+            }
+        }
         if cfg.training_mode
             && self.player_last_hp > 0
             && cur_hp > 0
@@ -1155,6 +1265,8 @@ impl CombatEngine {
                 limb_broken: false,
                 wakeups_configured: 0,
                 ai_tier_applied: BrawlerAiTier::Vanilla,
+                melee_only_owned: false,
+                execute_owned: false,
                 cadence_applied: AiAttackCadence::Vanilla,
                 fair_saved: None,
                 crowd_saved: None,
@@ -1680,6 +1792,9 @@ impl CombatEngine {
             };
             let dist = player_pos.dist(opp_pos);
             if dist > 22.0 {
+                if let Some(opp) = self.opponents.get_mut(&h) {
+                    Self::release_brawl(n, opp);
+                }
                 continue;
             }
 
@@ -1701,12 +1816,39 @@ impl CombatEngine {
             };
 
             let allow_ai_rules = is_human && !dead && !(cfg.spare_story_peds && is_spared);
-            if allow_ai_rules {
-                let engaged = opp_in_melee
-                    || n.get_melee_target_for_ped(h) == player
-                    || (player_in_melee && dist < 6.5);
-                if engaged {
-                    self.apply_opponent_rules(n, h, cfg);
+            let fighting =
+                allow_ai_rules && (opp_in_melee || n.get_melee_target_for_ped(h) == player);
+            if fighting || (allow_ai_rules && player_in_melee && dist < 6.5) {
+                self.apply_opponent_rules(n, h, cfg, fighting);
+            }
+            if let Some(opp) = self.opponents.get_mut(&h) {
+                if !fighting {
+                    Self::release_brawl(n, opp);
+                } else {
+                    if cfg.crowd_brawl_aggression {
+                        if !opp.melee_only_owned {
+                            opp.melee_only_owned = self.pool.claim_melee_only(host, n, h);
+                        }
+                    } else if std::mem::take(&mut opp.melee_only_owned) {
+                        n.set_melee_only(h, false);
+                    }
+                    let ruthless = cfg.ruthless_bosses
+                        && matches!(
+                            cfg.brawler_ai_tier,
+                            BrawlerAiTier::BossFighter
+                                | BrawlerAiTier::BossRaina
+                                | BrawlerAiTier::BossCokehead
+                                | BrawlerAiTier::RelentlessAggro
+                        );
+                    if ruthless
+                        && !opp.execute_owned
+                        && n.try_combat_attribute(h, combat_attr::CAN_EXECUTE_TARGET) == Some(false)
+                    {
+                        n.set_ped_combat_attribute(h, combat_attr::CAN_EXECUTE_TARGET, true);
+                        opp.execute_owned = true;
+                    } else if !ruthless && std::mem::take(&mut opp.execute_owned) {
+                        n.set_ped_combat_attribute(h, combat_attr::CAN_EXECUTE_TARGET, false);
+                    }
                 }
             }
 
@@ -2064,9 +2206,15 @@ impl CombatEngine {
         if cfg.fight_sweat {
             self.player_sweat = (self.player_sweat + 12.0).min(100.0);
             n.set_ped_sweat(player, self.player_sweat);
+            if cfg.sweaty_hair && self.player_sweat >= 36.0 {
+                n.set_hair_wetness(player, self.player_sweat);
+            }
             if let Some(opp) = self.opponents.get_mut(&victim) {
                 opp.sweat = (opp.sweat + 18.0).min(100.0);
                 n.set_ped_sweat(victim, opp.sweat);
+                if cfg.sweaty_hair && opp.sweat >= 36.0 {
+                    n.set_hair_wetness(victim, opp.sweat);
+                }
             }
         }
 
@@ -2161,7 +2309,13 @@ impl CombatEngine {
         }
     }
 
-    fn apply_opponent_rules(&mut self, n: TitleNatives, h: EntityHandle, cfg: Settings) {
+    fn apply_opponent_rules(
+        &mut self,
+        n: TitleNatives,
+        h: EntityHandle,
+        cfg: Settings,
+        fighting: bool,
+    ) {
         let Some(opp) = self.opponents.get_mut(&h) else {
             return;
         };
@@ -2287,7 +2441,10 @@ impl CombatEngine {
             }
         }
 
-        // Tougher Brawler AI profile tier (11 verified 1.0.2.1 combatbehaviour profiles).
+        if !fighting {
+            return;
+        }
+        // Tougher Brawler AI profile tier (24 verified 1.0.2.1 combatbehaviour profiles).
         if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla
             && opp.ai_tier_applied != cfg.brawler_ai_tier
         {
@@ -2304,6 +2461,21 @@ impl CombatEngine {
                 BrawlerAiTier::BossCokehead => combat_profile::BOSS_COKEHEAD,
                 BrawlerAiTier::Tactical => combat_profile::POLICE_TACTICAL,
                 BrawlerAiTier::Military => combat_profile::MILITARY,
+                BrawlerAiTier::AggroUntrained => crate::natives::joaat(b"AGGRO_UNTRAINED"),
+                BrawlerAiTier::AggroMix => crate::natives::joaat(b"AGGRO_MIX"),
+                BrawlerAiTier::PoliceAmbientSchlubby => {
+                    crate::natives::joaat(b"Police_Ambient_Schlubby")
+                }
+                BrawlerAiTier::GangFinalchapter => crate::natives::joaat(b"GANG_FINALCHAPTER"),
+                BrawlerAiTier::GangGuardia => crate::natives::joaat(b"GANG_GUARDIA"),
+                BrawlerAiTier::GangKingfishers => crate::natives::joaat(b"GANG_KINGFISHERS"),
+                BrawlerAiTier::GangKoltandassoc => crate::natives::joaat(b"GANG_KOLTANDASSOC"),
+                BrawlerAiTier::GangM7Mara => crate::natives::joaat(b"GANG_M7MARA"),
+                BrawlerAiTier::GangPolillanegra => crate::natives::joaat(b"GANG_POLILLANEGRA"),
+                BrawlerAiTier::GangFap => crate::natives::joaat(b"GANG_FAP"),
+                BrawlerAiTier::GangPtt => crate::natives::joaat(b"GANG_PTT"),
+                BrawlerAiTier::GangRussianmafia => crate::natives::joaat(b"GANG_RUSSIANMAFIA"),
+                BrawlerAiTier::GangSan4San => crate::natives::joaat(b"GANG_SAN4SAN"),
             };
             if profile != 0 {
                 n.set_ped_combat_info(h, profile);
@@ -2311,18 +2483,20 @@ impl CombatEngine {
             }
         }
 
-        // 3-Ring AI Melee Attack Cadence (`SET_PED_MELEE_ATTACK_TIMER`).
+        // 4-Ring AI Melee Attack Cadence (`SET_PED_MELEE_ATTACK_TIMER`).
         if cfg.ai_attack_cadence != opp.cadence_applied {
             match cfg.ai_attack_cadence {
                 AiAttackCadence::Vanilla => Self::reset_attack_cadence(n, h),
                 AiAttackCadence::Aggressive => {
                     n.set_ped_melee_attack_timer(h, 50.0, 650.0, melee_ring::PRIMARY);
                     n.set_ped_melee_attack_timer(h, 120.0, 800.0, melee_ring::SECONDARY);
+                    n.set_ped_melee_attack_timer(h, 85.0, 720.0, melee_ring::CHARGING);
                     n.set_ped_melee_attack_timer(h, 250.0, 1000.0, melee_ring::OUTER);
                 }
                 AiAttackCadence::Relentless => {
                     n.set_ped_melee_attack_timer(h, 0.0, 280.0, melee_ring::PRIMARY);
                     n.set_ped_melee_attack_timer(h, 50.0, 420.0, melee_ring::SECONDARY);
+                    n.set_ped_melee_attack_timer(h, 25.0, 350.0, melee_ring::CHARGING);
                     n.set_ped_melee_attack_timer(h, 120.0, 650.0, melee_ring::OUTER);
                 }
             }

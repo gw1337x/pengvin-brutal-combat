@@ -166,6 +166,7 @@ pub const BRAWLING_STYLE_BOSS: u32 = 0x25B5_F931;
 pub mod melee_ring {
     pub const PRIMARY: u32 = 0xDD67_6155;
     pub const SECONDARY: u32 = 0x5891_FDA9;
+    pub const CHARGING: u32 = 0x0933_CCBB;
     pub const OUTER: u32 = 0x1E12_0BF9;
 }
 
@@ -613,6 +614,18 @@ mod hash {
     pub const TASK_PUT_PED_DIRECTLY_INTO_MELEE: u64 = 0x7890_01C6_E393_2EB5;
     pub const TASK_GRAPPLE: u64 = 0x3105_1584_8865_D005;
     pub const SET_PED_MELEE_ABILITY: u64 = 0x0B0B_2E48_F90A_640D;
+    pub const SET_MELEE_ONLY: u64 = 0x00B9_ADCF_9CDA_1D8F;
+    pub const SET_MELEE_TARGET_RANGE: u64 = 0x3C23_7D14_184A_9CF6;
+    pub const RESET_MELEE_TARGET_RANGE: u64 = 0x70B5_4640_DE6D_2450;
+    pub const SET_MELEE_TRIGGER_RANGE: u64 = 0x49BF_8B0B_044F_142F;
+    pub const SET_MELEE_ACTION: u64 = 0xC8E3_8BF8_3B75_0BDF;
+    pub const PERSCHAR_FROM_PED: u64 = 0xC2AF_EF69_CD5E_1C47;
+    pub const MAKEUP_WEAR: u64 = 0xB21E_AEEC_FFE1_B337;
+    pub const HAIR_WETNESS: u64 = 0x1012_8FD6_A87E_E4A5;
+    pub const SET_MODIFIER: u64 = 0xDF6B_189F_EBC2_F881;
+    pub const MODIFIER_INDEX: u64 = 0x6C1D_4C2C_58FA_C6BD;
+    pub const MODIFIER_STRENGTH: u64 = 0x3AB3_C0C8_0248_B363;
+    pub const CLEAR_MODIFIER: u64 = 0x29CB_6E04_F1C0_B50D;
     pub const SET_PED_MELEE_ATTACK_TIMER: u64 = 0xD97D_0242_193A_B931;
     pub const ENABLE_PED_COMBAT_STANCE: u64 = 0xD7E6_EB2F_7F2A_BEB3;
     pub const CLEAR_PED_COMBAT_STANCE: u64 = 0x1694_9799_D9A3_FD3A;
@@ -1552,6 +1565,14 @@ impl TitleNatives {
         self.call_void(hash::RESET_PED_BRAWLING_STYLE, &[ped.lo, ped.hi]);
     }
 
+    pub fn try_combat_attribute(&self, ped: EntityHandle, attr: u32) -> Option<bool> {
+        self.call_u32(
+            hash::GET_PED_COMBAT_ATTRIBUTE,
+            &[ped.lo, ped.hi, attr.into()],
+        )
+        .map(|v| v != 0)
+    }
+
     pub fn get_ped_combat_attribute(&self, ped: EntityHandle, attr: u32) -> bool {
         ped.is_valid()
             && attr < 0xA3
@@ -1811,9 +1832,7 @@ impl GroundStabTable {
         self.active_pool.is_some()
     }
 
-    /// Pure read-only binary search matching `SortedTable_FindPtrByHash` (`0x1413D7DC0`)
-    /// on `*(DAT_14abb6490 + 8)`: 16-byte entries (`+0x00: u32 hash`, `+0x08: usize ptr`).
-    fn lookup_move(&self, host: Host, hash: u32) -> Option<usize> {
+    fn entries(&self, host: Host) -> Option<(usize, usize)> {
         if !self.supported {
             return None;
         }
@@ -1836,6 +1855,14 @@ impl GroundStabTable {
             return None;
         }
 
+        Some((entries, count))
+    }
+
+    /// Pure read-only binary search matching `SortedTable_FindPtrByHash` (`0x1413D7DC0`)
+    /// on `*(DAT_14abb6490 + 8)`: 16-byte entries (`+0x00: u32 hash`, `+0x08: usize ptr`).
+    fn lookup_move(&self, host: Host, hash: u32) -> Option<usize> {
+        let mem = host.memory();
+        let (entries, count) = self.entries(host)?;
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {
@@ -1998,9 +2025,7 @@ impl PedPoolReader {
         self.enabled
     }
 
-    /// Reads the ped's active `CMeleeAction` hash (`+0x10`) and `AT_STOMP` bit (`+0x80 & 0x20`,
-    /// bit 69) via the exact read-only lookup chain used by `Ped_IsPerformingMeleeAction`.
-    pub fn active_melee_action(&self, host: Host, ped: EntityHandle) -> Option<ActiveMeleeAction> {
+    fn entity_id(&self, host: Host, ped: EntityHandle) -> Option<u32> {
         if !self.enabled || !ped.is_valid() {
             return None;
         }
@@ -2017,6 +2042,14 @@ impl PedPoolReader {
             return None;
         }
         let entity_id = unsafe { mem.read_val::<u32>(ped_ptr + 0x9C)? };
+        Some(entity_id)
+    }
+
+    /// Reads the ped's active `CMeleeAction` hash (`+0x10`) and `AT_STOMP` bit (`+0x80 & 0x20`,
+    /// bit 69) via the exact read-only lookup chain used by `Ped_IsPerformingMeleeAction`.
+    pub fn active_melee_action(&self, host: Host, ped: EntityHandle) -> Option<ActiveMeleeAction> {
+        let mem = host.memory();
+        let entity_id = self.entity_id(host, ped)?;
         let comp46 = unsafe {
             mem.call_win64(
                 self.title_base + K_GET_COMPONENT_0X46_RVA,
@@ -2234,5 +2267,300 @@ mod tests {
         assert!(!is_one_hand_blunt_tool(weapon_hash::BAT_BASEBALL));
         assert!(!is_one_hand_blunt_tool(weapon_hash::SHOVEL));
         assert!(!is_one_hand_blunt_tool(weapon_hash::KNIFE));
+    }
+}
+
+// The setters don't return the old values. Only claim unoccupied fields on this build.
+impl PedPoolReader {
+    fn melee_component(&self, host: Host, ped: EntityHandle) -> Option<usize> {
+        let id = self.entity_id(host, ped)?;
+        let ptr = unsafe {
+            host.memory()
+                .call_win64(self.title_base + 0x04ED_A700, &[id.into()])
+                .ok()?
+        } as usize;
+        (ptr > 0x10000).then_some(ptr)
+    }
+
+    pub fn claim_melee_only(&self, host: Host, n: TitleNatives, ped: EntityHandle) -> bool {
+        let Some(ptr) = self.melee_component(host, ped) else {
+            return false;
+        };
+        let mem = host.memory();
+        let flags = unsafe { mem.read_val::<u8>(ptr + 0x10da9) };
+        let tracked = unsafe { mem.read_val::<u32>(ptr + 0x10dac) };
+        flags.is_some_and(|v| v & 4 == 0)
+            && tracked.is_some_and(|v| v & 16 == 0)
+            && n.set_melee_only(ped, true)
+    }
+}
+
+#[derive(Default)]
+pub struct PlayerReach {
+    target: bool,
+    trigger: bool,
+}
+
+impl PlayerReach {
+    pub fn active(&self) -> bool {
+        self.target || self.trigger
+    }
+
+    pub fn sync(
+        &mut self,
+        host: Host,
+        pool: &PedPoolReader,
+        n: TitleNatives,
+        ped: EntityHandle,
+        enable: bool,
+    ) {
+        const TARGET: f32 = 3.0;
+        const TRIGGER: f32 = 2.1;
+        if enable == self.active() {
+            return;
+        }
+        let Some(ptr) = pool.melee_component(host, ped) else {
+            *self = Self::default();
+            return;
+        };
+        let mem = host.memory();
+        let target = unsafe { mem.read_val::<f32>(ptr + 0x10d9c) };
+        let trigger = unsafe { mem.read_val::<f32>(ptr + 0xf86c) };
+        if enable {
+            if target == Some(0.0)
+                && trigger == Some(0.0)
+                && unsafe { mem.read_val::<u32>(ptr + 0x10dac) }.is_some_and(|v| v & (1 << 11) == 0)
+                && n.exists(hash::RESET_MELEE_TARGET_RANGE)
+            {
+                self.target = n.call_void(
+                    hash::SET_MELEE_TARGET_RANGE,
+                    &[ped.lo, ped.hi, TARGET.to_bits().into()],
+                );
+                self.trigger = n.call_void(
+                    hash::SET_MELEE_TRIGGER_RANGE,
+                    &[ped.lo, ped.hi, TRIGGER.to_bits().into()],
+                );
+            }
+        } else {
+            if self.target && target == Some(TARGET) {
+                n.call_void(hash::RESET_MELEE_TARGET_RANGE, &[ped.lo, ped.hi]);
+            }
+            if self.trigger && trigger == Some(TRIGGER) {
+                n.call_void(hash::SET_MELEE_TRIGGER_RANGE, &[ped.lo, ped.hi, 0]);
+            }
+            *self = Self::default();
+        }
+    }
+}
+
+impl TitleNatives {
+    pub fn set_melee_only(&self, ped: EntityHandle, enabled: bool) -> bool {
+        self.call_void(hash::SET_MELEE_ONLY, &[ped.lo, ped.hi, enabled.into()])
+    }
+
+    pub fn wear_makeup(&self, host: Host, player: EntityHandle) {
+        // This native takes a persistent character and a rank. An unknown rank
+        // falls back to clean, so check the live wear levels before requesting it.
+        if host.title_timestamp() != K_BUILD_STAMP || host.title_base() <= 0x10000 {
+            return;
+        }
+        let id = self.call_handle(hash::PERSCHAR_FROM_PED, &[player.lo, player.hi]);
+        if id.lo as u32 == 0 {
+            return;
+        }
+        let mem = host.memory();
+        let table = host.title_base() + 0x078A_BA48;
+        let Some(pairs) = (unsafe { mem.read_val::<usize>(table) }).filter(|&p| p > 0x10000) else {
+            return;
+        };
+        let Some(count) = (unsafe { mem.read_val::<u16>(table + 8) }).filter(|&n| n <= 64) else {
+            return;
+        };
+        for i in 0..usize::from(count) {
+            if let Some([key, 1]) = unsafe { mem.read_val::<[u32; 2]>(pairs + i * 8) } {
+                if key != 0 && key != 0x44E2_1C90 {
+                    self.call_void(hash::MAKEUP_WEAR, &[id.lo, id.hi, 1]);
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn set_hair_wetness(&self, ped: EntityHandle, sweat: f32) {
+        let intensity = (sweat * 0.0075).clamp(0.0, 0.75);
+        self.call_void(
+            hash::HAIR_WETNESS,
+            &[ped.lo, ped.hi, intensity.to_bits().into()],
+        );
+    }
+
+    pub fn try_special_move(&self, ped: EntityHandle, action: u32) -> bool {
+        self.call_bool(hash::SET_MELEE_ACTION, &[ped.lo, ped.hi, action.into()])
+    }
+}
+
+#[derive(Default)]
+pub struct Concussion {
+    last_hit: Option<u32>,
+    pulse: Option<(i32, u32)>,
+}
+
+impl Concussion {
+    pub fn active(&self) -> bool {
+        self.pulse.is_some() || self.last_hit.is_some()
+    }
+
+    fn transition_idle(host: Host) -> bool {
+        if host.title_timestamp() != K_BUILD_STAMP || host.title_base() <= 0x10000 {
+            return false;
+        }
+        let mem = host.memory();
+        unsafe {
+            mem.read_val::<i32>(host.title_base() + 0x0AB4_BB0C) == Some(-1)
+                && mem.read_val::<u8>(host.title_base() + 0x0AB4_BB18) == Some(0)
+        }
+    }
+
+    pub fn hit(&mut self, host: Host, n: TitleNatives, now: u32) {
+        let prev = self.last_hit.replace(now);
+        if self.pulse.is_some()
+            || !prev.is_some_and(|at| now.wrapping_sub(at) <= 3500)
+            || !Self::transition_idle(host)
+            || !n.exists(hash::CLEAR_MODIFIER)
+            || !n.exists(hash::MODIFIER_STRENGTH)
+            || n.call_i32(hash::MODIFIER_INDEX, &[]) != Some(-1)
+        {
+            return;
+        }
+        if n.call_void(hash::SET_MODIFIER, &[0x3352_1483])
+            && let Some(index) = n.call_i32(hash::MODIFIER_INDEX, &[]).filter(|i| *i >= 0)
+        {
+            self.pulse = Some((index, now));
+            self.last_hit = None;
+            self.tick(host, n, now, true);
+        }
+    }
+
+    fn strength(ms: u32) -> f32 {
+        let t = (ms as f32 / 120.0)
+            .min(1.0)
+            .min(700u32.saturating_sub(ms) as f32 / 580.0);
+        0.3 * t * t * (3.0 - 2.0 * t)
+    }
+
+    pub fn tick(&mut self, host: Host, n: TitleNatives, now: u32, enable: bool) {
+        if !enable {
+            self.last_hit = None;
+        }
+        let Some((index, start)) = self.pulse else {
+            return;
+        };
+        let Some(current) = n.call_i32(hash::MODIFIER_INDEX, &[]) else {
+            return;
+        };
+        let age = now.wrapping_sub(start);
+        if current != index || !Self::transition_idle(host) {
+            self.pulse = None;
+        } else if !enable || age >= 700 {
+            if n.call_void(hash::CLEAR_MODIFIER, &[]) {
+                self.pulse = None;
+            }
+        } else {
+            n.call_void(
+                hash::MODIFIER_STRENGTH,
+                &[Self::strength(age).to_bits().into()],
+            );
+        }
+    }
+}
+
+// Read a small slice per tick. Retain hashes only, never engine pointers to actions.
+#[derive(Default)]
+pub struct BrawlMoves {
+    entries: usize,
+    next: usize,
+    found: [Option<u32>; 4],
+    cycle: usize,
+}
+
+impl BrawlMoves {
+    const BITS: [usize; 4] = [36, 50, 51, 59];
+
+    fn eligible(flags: u64, bit: usize) -> bool {
+        flags & (1 << bit) != 0 && flags & ((1 << 22) | (1 << 62)) == 0
+    }
+
+    pub fn scan(&mut self, host: Host, table: &GroundStabTable) -> Option<()> {
+        let (entries, count) = table.entries(host)?;
+        if self.entries != entries {
+            *self = Self {
+                entries,
+                ..Default::default()
+            };
+        }
+        let mem = host.memory();
+        let end = (self.next + 24).min(count);
+        while self.next < end {
+            let offset = entries + self.next * 16;
+            self.next += 1;
+            let (key, ptr) = unsafe {
+                (
+                    mem.read_val::<u32>(offset)?,
+                    mem.read_val::<usize>(offset + 8)?,
+                )
+            };
+            if key == 0 || ptr <= 0x10000 || unsafe { mem.read_val::<u32>(ptr + 0x10) } != Some(key)
+            {
+                continue;
+            }
+            let flags = unsafe { mem.read_val::<u64>(ptr + 0x78)? };
+            for (i, bit) in Self::BITS.iter().enumerate() {
+                if Self::eligible(flags, *bit) {
+                    self.found[i].get_or_insert(key);
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub fn choose(&mut self, host: Host, table: &GroundStabTable, grapple: bool) -> Option<u32> {
+        for _ in 0..if grapple { 1 } else { 3 } {
+            let i = if grapple {
+                0
+            } else {
+                self.cycle = self.cycle % 3 + 1;
+                self.cycle
+            };
+            let Some(key) = self.found[i] else { continue };
+            let ptr = table.lookup_move(host, key)?;
+            let flags = unsafe { host.memory().read_val::<u64>(ptr + 0x78)? };
+            if Self::eligible(flags, Self::BITS[i]) {
+                return Some(key);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod brawl_tests {
+    use super::*;
+    #[test]
+    fn pulse_fades_and_is_bounded() {
+        assert_eq!(Concussion::strength(0), 0.0);
+        assert_eq!(Concussion::strength(120), 0.3);
+        assert_eq!(Concussion::strength(700), 0.0);
+        assert!((0..800).all(|t| (0.0..=0.3).contains(&Concussion::strength(t))));
+    }
+
+    #[test]
+    fn special_move_mask_excludes_executions_and_targets() {
+        for bit in BrawlMoves::BITS {
+            let action = 1u64 << bit;
+            assert!(BrawlMoves::eligible(action, bit));
+            assert!(!BrawlMoves::eligible(action | (1 << 22), bit));
+            assert!(!BrawlMoves::eligible(action | (1 << 62), bit));
+            assert!(!BrawlMoves::eligible(1 << 11, bit));
+        }
     }
 }

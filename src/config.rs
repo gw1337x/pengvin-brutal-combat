@@ -170,10 +170,23 @@ pub enum BrawlerAiTier {
     BossCokehead = 9,
     Tactical = 10,
     Military = 11,
+    AggroUntrained = 12,
+    AggroMix = 13,
+    PoliceAmbientSchlubby = 14,
+    GangFinalchapter = 15,
+    GangGuardia = 16,
+    GangKingfishers = 17,
+    GangKoltandassoc = 18,
+    GangM7Mara = 19,
+    GangPolillanegra = 20,
+    GangFap = 21,
+    GangPtt = 22,
+    GangRussianmafia = 23,
+    GangSan4San = 24,
 }
 
 impl BrawlerAiTier {
-    pub const LABELS: [&'static str; 12] = [
+    pub const LABELS: [&'static str; 25] = [
         "Vanilla",
         "Aggressive Street",
         "Strong Bouncer",
@@ -186,6 +199,19 @@ impl BrawlerAiTier {
         "Boss Cokehead",
         "Tactical Enforcer",
         "Military",
+        "Untrained Aggressor",
+        "Mixed Aggressor",
+        "Off-Duty Brawler",
+        "Final Chapter",
+        "Guardia",
+        "Kingfishers",
+        "Kolt and Associates",
+        "M7 Mara",
+        "Polilla Negra",
+        "FAP",
+        "PTT",
+        "Russian Mafia",
+        "San 4 San",
     ];
 
     pub const fn from_u32(v: u32) -> Self {
@@ -201,6 +227,19 @@ impl BrawlerAiTier {
             9 => Self::BossCokehead,
             10 => Self::Tactical,
             11 => Self::Military,
+            12 => Self::AggroUntrained,
+            13 => Self::AggroMix,
+            14 => Self::PoliceAmbientSchlubby,
+            15 => Self::GangFinalchapter,
+            16 => Self::GangGuardia,
+            17 => Self::GangKingfishers,
+            18 => Self::GangKoltandassoc,
+            19 => Self::GangM7Mara,
+            20 => Self::GangPolillanegra,
+            21 => Self::GangFap,
+            22 => Self::GangPtt,
+            23 => Self::GangRussianmafia,
+            24 => Self::GangSan4San,
             _ => Self::Vanilla,
         }
     }
@@ -219,6 +258,19 @@ impl BrawlerAiTier {
             Self::BossCokehead => "boss_cokehead",
             Self::Tactical => "tactical",
             Self::Military => "military",
+            Self::AggroUntrained => "aggro_untrained",
+            Self::AggroMix => "aggro_mix",
+            Self::PoliceAmbientSchlubby => "police_ambient_schlubby",
+            Self::GangFinalchapter => "gang_finalchapter",
+            Self::GangGuardia => "gang_guardia",
+            Self::GangKingfishers => "gang_kingfishers",
+            Self::GangKoltandassoc => "gang_koltandassoc",
+            Self::GangM7Mara => "gang_m7mara",
+            Self::GangPolillanegra => "gang_polillanegra",
+            Self::GangFap => "gang_fap",
+            Self::GangPtt => "gang_ptt",
+            Self::GangRussianmafia => "gang_russianmafia",
+            Self::GangSan4San => "gang_san4san",
         }
     }
 
@@ -236,6 +288,19 @@ impl BrawlerAiTier {
             "9" | "cokehead" | "boss_cokehead" => Some(Self::BossCokehead),
             "10" | "tactical" | "police_tactical" => Some(Self::Tactical),
             "11" | "military" => Some(Self::Military),
+            "12" | "aggro_untrained" => Some(Self::AggroUntrained),
+            "13" | "aggro_mix" => Some(Self::AggroMix),
+            "14" | "police_ambient_schlubby" => Some(Self::PoliceAmbientSchlubby),
+            "15" | "gang_finalchapter" => Some(Self::GangFinalchapter),
+            "16" | "gang_guardia" => Some(Self::GangGuardia),
+            "17" | "gang_kingfishers" => Some(Self::GangKingfishers),
+            "18" | "gang_koltandassoc" => Some(Self::GangKoltandassoc),
+            "19" | "gang_m7mara" => Some(Self::GangM7Mara),
+            "20" | "gang_polillanegra" => Some(Self::GangPolillanegra),
+            "21" | "gang_fap" => Some(Self::GangFap),
+            "22" | "gang_ptt" => Some(Self::GangPtt),
+            "23" | "gang_russianmafia" => Some(Self::GangRussianmafia),
+            "24" | "gang_san4san" => Some(Self::GangSan4San),
             _ => None,
         }
     }
@@ -309,6 +374,12 @@ pub struct Settings {
 
     // Euphoria physics, rocked guard-break & execution windows
     pub rocked_stagger: bool,
+    pub concussion_pulse: bool,
+    pub extended_reach: bool,
+    pub ruthless_bosses: bool,
+    pub sweaty_hair: bool,
+    pub makeup_wear: bool,
+    pub special_moves: bool,
     pub euphoria_stumbles: bool,
     pub execution_windows: bool,
     pub heavy_hit_disarm: bool,
@@ -377,6 +448,12 @@ impl Default for Settings {
             fight_sweat: true,
 
             rocked_stagger: false,
+            concussion_pulse: false,
+            extended_reach: false,
+            ruthless_bosses: false,
+            sweaty_hair: false,
+            makeup_wear: false,
+            special_moves: false,
             euphoria_stumbles: false,
             execution_windows: false,
             heavy_hit_disarm: false,
@@ -459,6 +536,12 @@ impl Settings {
             && self.dishevel_hair == o.dishevel_hair
             && self.fight_sweat == o.fight_sweat
             && self.rocked_stagger == o.rocked_stagger
+            && self.concussion_pulse == o.concussion_pulse
+            && self.extended_reach == o.extended_reach
+            && self.ruthless_bosses == o.ruthless_bosses
+            && self.sweaty_hair == o.sweaty_hair
+            && self.makeup_wear == o.makeup_wear
+            && self.special_moves == o.special_moves
             && self.euphoria_stumbles == o.euphoria_stumbles
             && self.execution_windows == o.execution_windows
             && self.heavy_hit_disarm == o.heavy_hit_disarm
@@ -521,6 +604,12 @@ impl Settings {
              FightSweat={}\n\n\
              [Physics]\n\
              RockedStagger={}\n\
+             ConcussionPulse={}\n\
+             ExtendedReach={}\n\
+             RuthlessBosses={}\n\
+             SweatyHair={}\n\
+             MakeupWear={}\n\
+             SpecialMoves={}\n\
              EuphoriaStumbles={}\n\
              ExecutionWindows={}\n\
              HeavyHitDisarm={}\n\n\
@@ -575,6 +664,12 @@ impl Settings {
             s.dishevel_hair,
             s.fight_sweat,
             s.rocked_stagger,
+            s.concussion_pulse,
+            s.extended_reach,
+            s.ruthless_bosses,
+            s.sweaty_hair,
+            s.makeup_wear,
+            s.special_moves,
             s.euphoria_stumbles,
             s.execution_windows,
             s.heavy_hit_disarm,
@@ -735,6 +830,30 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
 
             "rockedstagger" => match parse_bool(val) {
                 Some(b) => s.rocked_stagger = b,
+                None => bad = true,
+            },
+            "concussionpulse" => match parse_bool(val) {
+                Some(b) => s.concussion_pulse = b,
+                None => bad = true,
+            },
+            "extendedreach" => match parse_bool(val) {
+                Some(b) => s.extended_reach = b,
+                None => bad = true,
+            },
+            "ruthlessbosses" => match parse_bool(val) {
+                Some(b) => s.ruthless_bosses = b,
+                None => bad = true,
+            },
+            "makeupwear" => match parse_bool(val) {
+                Some(b) => s.makeup_wear = b,
+                None => bad = true,
+            },
+            "sweatyhair" => match parse_bool(val) {
+                Some(b) => s.sweaty_hair = b,
+                None => bad = true,
+            },
+            "specialmoves" => match parse_bool(val) {
+                Some(b) => s.special_moves = b,
                 None => bad = true,
             },
             "euphoriastumbles" => match parse_bool(val) {
@@ -967,6 +1086,12 @@ mod tests {
             dishevel_hair: false,
             fight_sweat: false,
             rocked_stagger: true,
+            concussion_pulse: true,
+            extended_reach: true,
+            ruthless_bosses: true,
+            sweaty_hair: true,
+            makeup_wear: true,
+            special_moves: true,
             euphoria_stumbles: true,
             execution_windows: true,
             heavy_hit_disarm: true,
@@ -1000,6 +1125,17 @@ mod tests {
         let parsed = parse_ini(&ini, Settings::default());
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert!(custom.approx_eq(parsed.settings));
+    }
+
+    #[test]
+    fn brawler_profiles_preserve_existing_indices_and_round_trip() {
+        assert_eq!(BrawlerAiTier::from_u32(11), BrawlerAiTier::Military);
+        for i in 0..BrawlerAiTier::LABELS.len() as u32 {
+            let tier = BrawlerAiTier::from_u32(i);
+            assert_eq!(tier as u32, i);
+            assert_eq!(BrawlerAiTier::from_ini(tier.as_ini()), Some(tier));
+            assert_eq!(BrawlerAiTier::from_ini(&i.to_string()), Some(tier));
+        }
     }
 
     #[test]
