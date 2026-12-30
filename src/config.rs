@@ -323,6 +323,7 @@ pub struct Settings {
     pub ground_stabs: bool,
     pub ground_pound_mode: GroundPoundMode,
     pub ground_pound_hits: i32,
+    pub ground_pound_include_clinches: bool,
     pub longer_knockdowns_ms: i32,
     pub grapple_assist: bool,
     pub hyper_env_brawling: bool,
@@ -388,6 +389,7 @@ impl Default for Settings {
             ground_stabs: true,
             ground_pound_mode: GroundPoundMode::Extended,
             ground_pound_hits: 8,
+            ground_pound_include_clinches: false,
             longer_knockdowns_ms: 0,
             grapple_assist: false,
             hyper_env_brawling: false,
@@ -467,6 +469,7 @@ impl Settings {
             && self.ground_stabs == o.ground_stabs
             && self.ground_pound_mode == o.ground_pound_mode
             && self.ground_pound_hits == o.ground_pound_hits
+            && self.ground_pound_include_clinches == o.ground_pound_include_clinches
             && self.longer_knockdowns_ms == o.longer_knockdowns_ms
             && self.grapple_assist == o.grapple_assist
             && self.hyper_env_brawling == o.hyper_env_brawling
@@ -530,6 +533,7 @@ impl Settings {
              GroundStabs={}\n\
              GroundPoundMode={}\n\
              GroundPoundHits={}\n\
+             GroundPoundIncludeClinches={}\n\
              LongerKnockdownsMs={}\n\
              GrappleAssist={}\n\
              HyperEnvBrawling={}\n\n\
@@ -581,6 +585,7 @@ impl Settings {
             s.ground_stabs,
             s.ground_pound_mode.as_ini(),
             s.ground_pound_hits,
+            s.ground_pound_include_clinches,
             s.longer_knockdowns_ms,
             s.grapple_assist,
             s.hyper_env_brawling,
@@ -773,6 +778,10 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
             "groundpoundhits" => match val.parse::<i32>() {
                 Ok(n) => s.ground_pound_hits = n,
                 Err(_) => bad = true,
+            },
+            "groundpoundincludeclinches" => match parse_bool(val) {
+                Some(b) => s.ground_pound_include_clinches = b,
+                None => bad = true,
             },
             "longerknockdownsms" => match val.parse::<i32>() {
                 Ok(n) => s.longer_knockdowns_ms = n,
@@ -968,6 +977,7 @@ mod tests {
             ground_stabs: false,
             ground_pound_mode: GroundPoundMode::Infinite,
             ground_pound_hits: 14,
+            ground_pound_include_clinches: true,
             longer_knockdowns_ms: 1500,
             grapple_assist: true,
             hyper_env_brawling: true,

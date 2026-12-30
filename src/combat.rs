@@ -449,6 +449,7 @@ struct TrackedOpponent {
     crowd_saved: Option<SavedCombatTuning>,
     grapple_saved: Option<Vec<(u32, bool)>>,
     flags: FlagOwnership,
+    target_flags: FlagOwnership,
     pcf: PcfOwnership,
 }
 
@@ -647,12 +648,15 @@ impl CombatEngine {
     fn restore_opponent(n: TitleNatives, opp: &mut TrackedOpponent) {
         if !opp.handle.is_valid() || !n.does_entity_exist(opp.handle) {
             opp.flags = FlagOwnership::default();
+            opp.target_flags = FlagOwnership::default();
             opp.pcf = PcfOwnership::default();
             return;
         }
         let h = opp.handle;
         opp.flags
             .clear_all(|f| n.clear_melee_action_disable_flag(h, f));
+        opp.target_flags
+            .clear_all(|f| n.clear_target_action_disable_flag(h, f));
         opp.pcf
             .restore_all(|flag, orig| n.set_ped_config_flag(h, flag, orig));
         if let Some(saved) = opp.fair_saved.take() {
@@ -1063,6 +1067,7 @@ impl CombatEngine {
                 crowd_saved: None,
                 grapple_saved: None,
                 flags: FlagOwnership::default(),
+                target_flags: FlagOwnership::default(),
                 pcf: PcfOwnership::default(),
             },
         );
@@ -1080,12 +1085,20 @@ impl CombatEngine {
         cfg: Settings,
         now_ms: u32,
     ) {
-        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 300 {
+        if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 250 {
             return;
         }
-        let performing_stomp = STOMP_ACTIONS
-            .iter()
-            .any(|&h| n.is_ped_performing_melee_action(player, 0, h));
+        let active_action = self.pool.active_melee_action(host, player);
+        let already_ground_stab = active_action.is_some_and(|a| {
+            KNIFE_GROUND_STABS.contains(&a.hash) || HEAVY_BLADE_GROUND_CHOPS.contains(&a.hash)
+        });
+        if already_ground_stab {
+            return;
+        }
+        let performing_stomp = active_action.is_some_and(|a| a.is_stomp)
+            || STOMP_ACTIONS
+                .iter()
+                .any(|&h| n.is_ped_performing_melee_action(player, 0, h));
         if !performing_stomp {
             return;
         }
@@ -1137,9 +1150,12 @@ impl CombatEngine {
 
         let ok = n.task_put_ped_directly_into_melee(player, target, action);
         if cfg.debug_log {
+            let orig_hash = active_action.map_or(0, |a| a.hash);
             host.log(
                 LogLevel::Debug,
-                &format!("Ground-stab swap ({weapon_class:?}) -> action 0x{action:08X} ok={ok}"),
+                &format!(
+                    "Ground-stab swap ({weapon_class:?}, stomp=0x{orig_hash:08X}) -> action 0x{action:08X} ok={ok}"
+                ),
             );
         }
     }
@@ -1326,15 +1342,47 @@ impl CombatEngine {
             return;
         }
 
+        // Distinguish true mounted ground-and-pound (victim lying flat on the ground, player
+        // kneeling/crouched over them) from standing clinches (e.g., bent-over knee-to-face
+        // clinch where the player stands upright and victim's head is ~1.0m+ off the floor).
+        let victim_on_ground = n
+            .get_ped_bone_coords(victim, BONE_HEAD, Vec3::default())
+            .zip(n.get_entity_coords(victim, false))
+            .zip(n.get_ped_bone_coords(player, BONE_HEAD, Vec3::default()))
+            .is_some_and(|((v_head, v_root), p_head)| {
+                let ground_z = v_root.z - n.get_entity_height_above_ground(victim);
+                let v_head_h = v_head.z - ground_z;
+                let p_head_h = p_head.z - ground_z;
+                v_head_h < 0.65 && p_head_h < 1.35
+            });
+        let is_mounted = posture == grapple_posture::GS_MOUNTED || victim_on_ground;
+        if !is_mounted && !cfg.ground_pound_include_clinches {
+            if self.ground_pound.active {
+                let prev = self.ground_pound.victim;
+                self.ground_pound.reset();
+                if let Some(opp) = self.opponents.get_mut(&prev) {
+                    opp.flags
+                        .clear_all(|f| n.clear_melee_action_disable_flag(prev, f));
+                }
+            }
+            return;
+        }
+
         self.ground_pound.enter(victim, now_ms);
+
+        // Keep activity watchdog fresh while player is actively landing grapple strikes/actions
+        // (`state == 3` action/punch, `state == 4` struggle), even if low scale deals 0 int drop.
+        let grapple_state = n.get_ped_grapple_state(player);
+        if grapple_state == 3 || grapple_state == 4 {
+            self.ground_pound.last_activity_ms = now_ms;
+        }
 
         if cfg.debug_log && posture != self.ground_pound.last_logged_action {
             self.ground_pound.last_logged_action = posture;
-            let state = n.get_ped_grapple_state(player);
             host.log(
                 LogLevel::Debug,
                 &format!(
-                    "Grapple active: state={state} posture={} (0x{posture:08X}) hits={}",
+                    "Grapple active: state={grapple_state} posture={} (0x{posture:08X}) mounted={is_mounted} hits={}",
                     grapple_posture::name(posture),
                     self.ground_pound.hits_landed
                 ),
@@ -1605,22 +1653,29 @@ impl CombatEngine {
 
         // Early-hit HP floor: prevent 1-2 hit KOs on the first `min_hits_before_ko` strikes
         // WITHOUT blocking normal melee combo branches (avoids any fighting pause).
+        // Also guards prolonged blade fights even if `scale_blade_weapons` is off.
         let weapon_guarded = match weapon_class {
-            MeleeClass::Unarmed | MeleeClass::Knuckles => true,
-            MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
+            MeleeClass::Unarmed | MeleeClass::Knuckles => cfg.scaling_enabled,
+            MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => {
+                cfg.scaling_enabled && cfg.scale_blunt_weapons
+            }
             MeleeClass::LightBlade | MeleeClass::HeavyBlade => {
-                cfg.scale_blade_weapons || cfg.prolonged_blade_fights
+                (cfg.scaling_enabled && cfg.scale_blade_weapons) || cfg.prolonged_blade_fights
             }
             MeleeClass::None => false,
         };
-        if cfg.scaling_enabled
-            && cfg.min_hits_before_ko > 0
+        let min_hits_floor = if cfg.prolonged_blade_fights && weapon_class.is_blade() {
+            cfg.min_hits_before_ko.max(4)
+        } else {
+            cfg.min_hits_before_ko
+        };
+        if min_hits_floor > 0
             && weapon_guarded
             && !(cfg.spare_story_peds && is_spared)
             && is_human
             && !dead
             && cur_hp > 0
-            && (hits_taken as i32) < cfg.min_hits_before_ko
+            && (hits_taken as i32) < min_hits_floor
         {
             let early_floor = (max_hp * 50 / 100).max(55).min(max_hp);
             if cur_hp < early_floor {
@@ -2131,8 +2186,10 @@ impl CombatEngine {
             }
         }
 
-        // 1. Prolonged blade fights: suppress instant stab execution until the opponent is low HP
-        //    or already downed/ragdolled (so ground-stabs on downed NPCs always work cleanly).
+        // 1. Prolonged blade fights: suppress instant stab executions, stealth kills, and
+        //    takedowns on BOTH player and target until the opponent is low HP or already downed
+        //    (so ground-stabs on downed NPCs always work cleanly).
+        let mut desired_target_flags: Vec<u32> = Vec::with_capacity(4);
         if cfg.prolonged_blade_fights && weapon_class.is_blade() && !target_downed {
             let min_hits = cfg.min_hits_before_ko.max(4) as u32;
             let allow_finisher = target_info.is_some_and(|o| {
@@ -2140,12 +2197,19 @@ impl CombatEngine {
             });
             if !allow_finisher {
                 desired.push(adf::EXECUTION_KILL);
+                desired.push(adf::STEALTH_KILL);
+                desired.push(adf::TAKEDOWN);
+                desired_target_flags.push(adf::EXECUTION_KILL);
+                desired_target_flags.push(adf::STEALTH_KILL);
+                desired_target_flags.push(adf::TAKEDOWN);
             }
         }
 
-        // 2. Prevent unarmed-vs-melee-weapon instant grab-disarm-KO.
+        // 2. Prevent unarmed-vs-melee-weapon instant grab-disarm-KO (set on BOTH actor and target
+        //    so neither side triggers an automatic disarm branch).
         if cfg.prevent_auto_disarm && weapon_class.is_unarmed_or_knuckles() {
             desired.push(adf::DISARM);
+            desired_target_flags.push(adf::DISARM);
         }
 
         // 3. Training mode: prevent accidental melee/grapple KOs while sparring.
@@ -2192,6 +2256,21 @@ impl CombatEngine {
             |f| n.set_melee_action_disable_flag(player, f),
             |f| n.clear_melee_action_disable_flag(player, f),
         );
+
+        // Sync target-side disable flags (`SET_PED_TARGET_ACTION_DISABLE_FLAG`) on the current
+        // melee target and clear any previously targeted opponent.
+        for (&h, opp) in &mut self.opponents {
+            let want: &[u32] = if h == melee_target && !target_spared {
+                &desired_target_flags
+            } else {
+                &[]
+            };
+            opp.target_flags.sync_desired(
+                want,
+                |f| n.set_target_action_disable_flag(h, f),
+                |f| n.clear_target_action_disable_flag(h, f),
+            );
+        }
 
         // 6. Hyper-Environmental Brawling: explicitly clear ambient environmental locks on player
         //    during active melee exchanges against non-spared opponents.

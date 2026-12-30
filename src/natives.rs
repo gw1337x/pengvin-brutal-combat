@@ -546,6 +546,7 @@ mod hash {
     pub const GET_PED_HEALTH_STATE: u64 = 0x7B47_46AD_264E_F619;
     pub const WAS_PED_KNOCKED_OUT: u64 = 0x1531_12DE_9E89_808C;
     pub const GET_PED_LAST_DAMAGE_BONE: u64 = 0x4261_5B63_28A6_9F09;
+    pub const GET_PED_BONE_COORDS: u64 = 0xBF17_94B1_E83F_8039;
     pub const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
     pub const IS_WEAPON_MELEE_WEAPON: u64 = 0x2BDF_BF25_6A6C_7C23;
     pub const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
@@ -562,6 +563,8 @@ mod hash {
     pub const IS_PED_PERFORMING_MELEE_ACTION: u64 = 0x0667_F028_2335_E6E2;
     pub const SET_PED_MELEE_ACTION_DISABLE_FLAG: u64 = 0x9342_9835_3F80_68EE;
     pub const CLEAR_PED_MELEE_ACTION_DISABLE_FLAG: u64 = 0x5117_488E_EC42_0EA9;
+    pub const SET_PED_TARGET_ACTION_DISABLE_FLAG: u64 = 0x66E4_AFB2_2913_D6D9;
+    pub const CLEAR_PED_TARGET_ACTION_DISABLE_FLAG: u64 = 0xE938_BD84_E5FB_A373;
     pub const TASK_PUT_PED_DIRECTLY_INTO_MELEE: u64 = 0x7890_01C6_E393_2EB5;
     pub const TASK_GRAPPLE: u64 = 0x3105_1584_8865_D005;
     pub const SET_PED_MELEE_ABILITY: u64 = 0x0B0B_2E48_F90A_640D;
@@ -846,6 +849,26 @@ impl TitleNatives {
         }
     }
 
+    pub fn get_ped_bone_coords(
+        &self,
+        ped: EntityHandle,
+        bone_id: u32,
+        offset: Vec3,
+    ) -> Option<Vec3> {
+        if !ped.is_valid() {
+            return None;
+        }
+        let off = offset.to_slots();
+        // Verified 5-slot call -> 2-slot Vec3 return in c_4bb68f0.c (`4bcbf70`)
+        unsafe {
+            self.n.call::<2>(
+                hash::GET_PED_BONE_COORDS,
+                &[ped.lo, ped.hi, u64::from(bone_id), off[0], off[1]],
+            )
+        }
+        .map(|r| Vec3::from_slots(r[0], r[1]))
+    }
+
     pub fn get_selected_ped_weapon(&self, ped: EntityHandle) -> u32 {
         if !ped.is_valid() {
             return weapon_hash::UNARMED_1021;
@@ -971,6 +994,26 @@ impl TitleNatives {
         }
         self.call_void(
             hash::CLEAR_PED_MELEE_ACTION_DISABLE_FLAG,
+            &[ped.lo, ped.hi, u64::from(flag_index)],
+        );
+    }
+
+    pub fn set_target_action_disable_flag(&self, ped: EntityHandle, flag_index: u32) {
+        if !ped.is_valid() || flag_index >= 63 {
+            return;
+        }
+        self.call_void(
+            hash::SET_PED_TARGET_ACTION_DISABLE_FLAG,
+            &[ped.lo, ped.hi, u64::from(flag_index)],
+        );
+    }
+
+    pub fn clear_target_action_disable_flag(&self, ped: EntityHandle, flag_index: u32) {
+        if !ped.is_valid() || flag_index >= 63 {
+            return;
+        }
+        self.call_void(
+            hash::CLEAR_PED_TARGET_ACTION_DISABLE_FLAG,
             &[ped.lo, ped.hi, u64::from(flag_index)],
         );
     }
@@ -1629,8 +1672,18 @@ impl EnvMeleeGuard {
 
 const K_POOL_RVA: usize = 0x0ABB_6918;
 const K_ENTITY_TO_HANDLE_RVA: usize = 0x01FB_BAC0;
+const K_SCRIPT_ENTITY_RESOLVE_RVA: usize = 0x037C_0820;
+const K_GET_COMPONENT_0X46_RVA: usize = 0x04DA_10F0;
+const K_FIND_TASK_0X8B_RVA: usize = 0x052F_0240;
 const K_ENTITY_POS_OFFSET: usize = 0x70;
 const K_INVALID_PED: u32 = 0x1FFFF;
+
+/// Active `CMeleeAction` snapshot from `Task 0x8B` (`Ped_IsPerformingMeleeAction` chain).
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveMeleeAction {
+    pub hash: u32,
+    pub is_stomp: bool,
+}
 
 pub struct PedPoolReader {
     enabled: bool,
@@ -1649,6 +1702,58 @@ impl PedPoolReader {
 
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Reads the ped's active `CMeleeAction` hash (`+0x10`) and `AT_STOMP` bit (`+0x80 & 0x20`,
+    /// bit 69) via the exact read-only lookup chain used by `Ped_IsPerformingMeleeAction`.
+    pub fn active_melee_action(&self, host: Host, ped: EntityHandle) -> Option<ActiveMeleeAction> {
+        if !self.enabled || !ped.is_valid() {
+            return None;
+        }
+        let mem = host.memory();
+        let mut handle = ped;
+        let ped_ptr = unsafe {
+            mem.call_win64(
+                self.title_base + K_SCRIPT_ENTITY_RESOLVE_RVA,
+                &[(&raw mut handle) as usize as u64],
+            )
+            .ok()? as usize
+        };
+        if ped_ptr <= 0x10000 {
+            return None;
+        }
+        let entity_id = unsafe { mem.read_val::<u32>(ped_ptr + 0x9C)? };
+        let comp46 = unsafe {
+            mem.call_win64(
+                self.title_base + K_GET_COMPONENT_0X46_RVA,
+                &[u64::from(entity_id)],
+            )
+            .ok()? as usize
+        };
+        if comp46 <= 0x10000 {
+            return None;
+        }
+        let task_slots = unsafe { mem.read_val::<usize>(comp46 + 0x650)? };
+        if task_slots <= 0x10000 {
+            return None;
+        }
+        let task8b = unsafe {
+            mem.call_win64(self.title_base + K_FIND_TASK_0X8B_RVA, &[task_slots as u64])
+                .ok()? as usize
+        };
+        if task8b <= 0x10000 {
+            return None;
+        }
+        let action_ptr = unsafe { mem.read_val::<usize>(task8b + 0x128)? };
+        if action_ptr <= 0x10000 {
+            return None;
+        }
+        let hash = unsafe { mem.read_val::<u32>(action_ptr + 0x10)? };
+        let flags_80 = unsafe { mem.read_val::<u8>(action_ptr + 0x80)? };
+        Some(ActiveMeleeAction {
+            hash,
+            is_stomp: (flags_80 & 0x20) != 0,
+        })
     }
 
     /// Collects live ped handles within `max_radius` meters of `center` (excluding `player`).

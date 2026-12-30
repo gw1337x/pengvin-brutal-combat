@@ -64,6 +64,7 @@ struct ConfigIds {
     ground_stabs: Option<ConfigId>,
     ground_pound_mode: Option<ConfigId>,
     ground_pound_hits: Option<ConfigId>,
+    ground_pound_include_clinches: Option<ConfigId>,
     longer_knockdowns_ms: Option<ConfigId>,
     grapple_assist: Option<ConfigId>,
     hyper_env_brawling: Option<ConfigId>,
@@ -191,6 +192,10 @@ impl BrutalCombatMod {
                 d.ground_pound_mode as u32,
             )),
             ground_pound_hits: i(ids.ground_pound_hits, d.ground_pound_hits),
+            ground_pound_include_clinches: b(
+                ids.ground_pound_include_clinches,
+                d.ground_pound_include_clinches,
+            ),
             longer_knockdowns_ms: i(ids.longer_knockdowns_ms, d.longer_knockdowns_ms),
             grapple_assist: b(ids.grapple_assist, d.grapple_assist),
             hyper_env_brawling: b(ids.hyper_env_brawling, d.hyper_env_brawling),
@@ -298,6 +303,10 @@ impl BrutalCombatMod {
         sb(ids.ground_stabs, s.ground_stabs);
         sc(ids.ground_pound_mode, s.ground_pound_mode as u32);
         si(ids.ground_pound_hits, s.ground_pound_hits);
+        sb(
+            ids.ground_pound_include_clinches,
+            s.ground_pound_include_clinches,
+        );
         si(ids.longer_knockdowns_ms, s.longer_knockdowns_ms);
         sb(ids.grapple_assist, s.grapple_assist);
         sb(ids.hyper_env_brawling, s.hyper_env_brawling);
@@ -725,6 +734,14 @@ impl NativeMod for BrutalCombatMod {
                 2,
                 30,
                 1,
+                None,
+                0,
+            ),
+            ground_pound_include_clinches: cfg.register_bool(
+                "ground_pound_include_clinches",
+                "Include Standing Clinches",
+                "Also extend standing clinches (e.g. knee-to-face) when Ground-and-Pound is active (off = mounted ground-and-pound only).",
+                d.ground_pound_include_clinches,
                 None,
                 0,
             ),
