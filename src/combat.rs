@@ -15,11 +15,12 @@ use crate::config::{
     AiAttackCadence, BrawlerAiTier, CombatStyleMode, GroundPoundMode, PlayerStylePreset, Settings,
 };
 use crate::natives::{
-    BONE_HEAD, BONE_NECK, BONE_SPINE3, BRAWLING_STYLE_BOSS, DAMAGE_PACK_BODY_ZONES,
+    BONE_HEAD, BONE_L_FOOT, BONE_R_FOOT, BONE_SPINE3, BRAWLING_STYLE_BOSS, DAMAGE_PACK_BODY_ZONES,
     DAMAGE_PACK_HEAD_NECK, DAMAGE_TYPE_MELEE, EntityHandle, EnvMeleeGuard,
     HEAVY_BLADE_GROUND_CHOPS, KNIFE_GROUND_STABS, MeleeClass, PedPoolReader, STOMP_ACTIONS,
     TitleNatives, Vec3, adf, cam_shake, combat_attr, combat_float, combat_profile, grapple_posture,
-    health_state, melee_ability, melee_action_mask, melee_ring, pcf, rbf, speech_event,
+    health_state, is_head_or_neck_bone, melee_ability, melee_action_mask, melee_ring, pcf, rbf,
+    speech_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -249,6 +250,10 @@ pub struct GroundPoundTracker {
     pub victim: EntityHandle,
     pub hits_landed: i32,
     pub last_activity_ms: u32,
+    pub last_state_strike_ms: u32,
+    pub prev_grapple_state: i32,
+    pub pre_mount_hp: i32,
+    pub finish_hp_applied: bool,
     pub release_requested: bool,
     pub last_logged_action: u32,
 }
@@ -263,6 +268,10 @@ impl GroundPoundTracker {
             self.victim = victim;
             self.hits_landed = 0;
             self.last_activity_ms = now_ms;
+            self.last_state_strike_ms = 0;
+            self.prev_grapple_state = -1;
+            self.pre_mount_hp = 0;
+            self.finish_hp_applied = false;
             self.release_requested = false;
             self.last_logged_action = 0;
         }
@@ -272,7 +281,28 @@ impl GroundPoundTracker {
         if self.active {
             self.hits_landed = self.hits_landed.saturating_add(1);
             self.last_activity_ms = now_ms;
+            self.last_state_strike_ms = now_ms;
         }
+    }
+
+    pub fn on_grapple_state(&mut self, state: i32, now_ms: u32) {
+        if !self.active {
+            return;
+        }
+        // State 3 = active grapple strike/action, state 4 = struggle.
+        if state == 3 || state == 4 {
+            self.last_activity_ms = now_ms;
+        }
+        // Count strike transitions into state 3 even if 5% melee scale produced 0 integer HP drop,
+        // debounced against `on_hit` so a single punch is never double-counted.
+        if state == 3
+            && self.prev_grapple_state != 3
+            && now_ms.wrapping_sub(self.last_state_strike_ms) >= 350
+        {
+            self.hits_landed = self.hits_landed.saturating_add(1);
+            self.last_state_strike_ms = now_ms;
+        }
+        self.prev_grapple_state = state;
     }
 
     pub fn should_protect(&self, mode: GroundPoundMode, max_hits: i32, now_ms: u32) -> bool {
@@ -442,6 +472,7 @@ struct TrackedOpponent {
     props_knocked: bool,
     groggy_applied: bool,
     exec_vuln_applied: bool,
+    limb_broken: bool,
     wakeups_configured: i32,
     ai_tier_applied: BrawlerAiTier,
     cadence_applied: AiAttackCadence,
@@ -783,12 +814,14 @@ impl CombatEngine {
             self.player_sweat = (self.player_sweat - 0.15).max(0.0);
         }
 
-        // 4. Determine player's active melee weapon class & melee target.
+        // 4. Determine player's active melee weapon class, active CMeleeAction, & melee target.
         let weapon = n.get_selected_ped_weapon(player);
         let weapon_class = MeleeClass::classify(weapon, n.is_weapon_melee(weapon));
         let in_melee = n.is_ped_in_melee_combat(player);
         let melee_target = n.get_melee_target_for_ped(player);
         let is_grappling = n.get_ped_is_grappling(player);
+        let active_action = self.pool.active_melee_action(host, player);
+        let in_limb_break = active_action.is_some_and(|a| a.is_limb_break);
 
         // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
         self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
@@ -810,6 +843,7 @@ impl CombatEngine {
                 player,
                 player_pos,
                 melee_target,
+                active_action,
                 weapon_class,
                 cfg,
                 now_ms,
@@ -832,13 +866,22 @@ impl CombatEngine {
             player_pos,
             weapon_class,
             in_melee || is_grappling,
+            in_limb_break,
             cfg,
             now_ms,
         );
 
         // 12. Apply outgoing melee damage scaling (AFTER reading last frame's damage so damage is
         //     never measured against the next frame's scale).
-        self.update_player_damage_scale(n, player, melee_target, weapon_class, cfg, now_ms);
+        self.update_player_damage_scale(
+            n,
+            player,
+            melee_target,
+            weapon_class,
+            in_limb_break,
+            cfg,
+            now_ms,
+        );
 
         // 13. Sync owned `ADF_*` flags on player (prolonged blades, prevent disarm, fighting style
         //     rules, hyper-env brawling, ground-and-pound knockout/release control).
@@ -1060,6 +1103,7 @@ impl CombatEngine {
                 props_knocked: false,
                 groggy_applied: false,
                 exec_vuln_applied: false,
+                limb_broken: false,
                 wakeups_configured: 0,
                 ai_tier_applied: BrawlerAiTier::Vanilla,
                 cadence_applied: AiAttackCadence::Vanilla,
@@ -1081,6 +1125,7 @@ impl CombatEngine {
         player: EntityHandle,
         player_pos: Vec3,
         melee_target: EntityHandle,
+        active_action: Option<crate::natives::ActiveMeleeAction>,
         weapon_class: MeleeClass,
         cfg: Settings,
         now_ms: u32,
@@ -1088,7 +1133,6 @@ impl CombatEngine {
         if now_ms.wrapping_sub(self.last_stomp_swap_ms) < 250 {
             return;
         }
-        let active_action = self.pool.active_melee_action(host, player);
         let already_ground_stab = active_action.is_some_and(|a| {
             KNIFE_GROUND_STABS.contains(&a.hash) || HEAVY_BLADE_GROUND_CHOPS.contains(&a.hash)
         });
@@ -1342,47 +1386,46 @@ impl CombatEngine {
             return;
         }
 
-        // Distinguish true mounted ground-and-pound (victim lying flat on the ground, player
-        // kneeling/crouched over them) from standing clinches (e.g., bent-over knee-to-face
-        // clinch where the player stands upright and victim's head is ~1.0m+ off the floor).
-        let victim_on_ground = n
-            .get_ped_bone_coords(victim, BONE_HEAD, Vec3::default())
-            .zip(n.get_entity_coords(victim, false))
-            .zip(n.get_ped_bone_coords(player, BONE_HEAD, Vec3::default()))
-            .is_some_and(|((v_head, v_root), p_head)| {
-                let ground_z = v_root.z - n.get_entity_height_above_ground(victim);
-                let v_head_h = v_head.z - ground_z;
-                let p_head_h = p_head.z - ground_z;
-                v_head_h < 0.65 && p_head_h < 1.35
-            });
-        let is_mounted = posture == grapple_posture::GS_MOUNTED || victim_on_ground;
-        if !is_mounted && !cfg.ground_pound_include_clinches {
-            if self.ground_pound.active {
-                let prev = self.ground_pound.victim;
-                self.ground_pound.reset();
-                if let Some(opp) = self.opponents.get_mut(&prev) {
-                    opp.flags
-                        .clear_all(|f| n.clear_melee_action_disable_flag(prev, f));
+        // Distinguish true mounted ground-and-pound (victim lying flat on the ground) from standing
+        // clinches (e.g., bent-over knee-to-face) using verified 1.0.2.1 skeleton world positions:
+        // head-to-foot vertical delta is <0.55m when lying down vs ~1.05..1.65m when standing.
+        // Once latched for this victim, stay latched for the entire mount so mid-punch posture
+        // bobbing can never drop protection and accidentally kill the victim.
+        let already_latched = self.ground_pound.active && self.ground_pound.victim == victim;
+        if !already_latched {
+            let victim_lying_flat = n
+                .get_bone_world_pos(victim, BONE_HEAD)
+                .zip(
+                    n.get_bone_world_pos(victim, BONE_L_FOOT)
+                        .or_else(|| n.get_bone_world_pos(victim, BONE_R_FOOT)),
+                )
+                .is_some_and(|(head, foot)| (head.z - foot.z).abs() < 0.55);
+            let is_mounted = posture == grapple_posture::GS_MOUNTED || victim_lying_flat;
+            if !is_mounted && !cfg.ground_pound_include_clinches {
+                if self.ground_pound.active {
+                    let prev = self.ground_pound.victim;
+                    self.ground_pound.reset();
+                    if let Some(opp) = self.opponents.get_mut(&prev) {
+                        opp.flags
+                            .clear_all(|f| n.clear_melee_action_disable_flag(prev, f));
+                    }
                 }
+                return;
             }
-            return;
+            let pre_hp = n.get_entity_health(victim);
+            self.ground_pound.enter(victim, now_ms);
+            self.ground_pound.pre_mount_hp = pre_hp;
         }
 
-        self.ground_pound.enter(victim, now_ms);
-
-        // Keep activity watchdog fresh while player is actively landing grapple strikes/actions
-        // (`state == 3` action/punch, `state == 4` struggle), even if low scale deals 0 int drop.
         let grapple_state = n.get_ped_grapple_state(player);
-        if grapple_state == 3 || grapple_state == 4 {
-            self.ground_pound.last_activity_ms = now_ms;
-        }
+        self.ground_pound.on_grapple_state(grapple_state, now_ms);
 
         if cfg.debug_log && posture != self.ground_pound.last_logged_action {
             self.ground_pound.last_logged_action = posture;
             host.log(
                 LogLevel::Debug,
                 &format!(
-                    "Grapple active: state={grapple_state} posture={} (0x{posture:08X}) mounted={is_mounted} hits={}",
+                    "Grapple active: state={grapple_state} posture={} (0x{posture:08X}) hits={}",
                     grapple_posture::name(posture),
                     self.ground_pound.hits_landed
                 ),
@@ -1414,11 +1457,24 @@ impl CombatEngine {
             );
 
             if protect {
+                // Top up victim back to max HP whenever they dip below 75% so no mounted strike
+                // can ever accidentally kill them, while leaving enough headroom below max_hp for
+                // every punch to register a normal HP drop (hit-stop, rumble, facial bruising).
                 let hp = n.get_entity_health(victim);
-                let floor = (opp.max_hp * 45 / 100).max(55).min(opp.max_hp);
-                if hp > 0 && hp < floor && !n.is_entity_dead(victim) {
-                    n.set_entity_health(victim, floor);
-                    opp.last_hp = floor;
+                let refill_at = (opp.max_hp * 75 / 100).max(75).min(opp.max_hp);
+                if hp > 0 && hp < refill_at && !n.is_entity_dead(victim) {
+                    n.set_entity_health(victim, opp.max_hp);
+                    opp.last_hp = opp.max_hp;
+                }
+            } else if !self.ground_pound.finish_hp_applied {
+                // Once Extended hits are reached or Infinite release is pressed, bring HP down so
+                // the finishing strike cleanly knocks out the victim.
+                self.ground_pound.finish_hp_applied = true;
+                let hp = n.get_entity_health(victim);
+                let finish_hp = self.ground_pound.pre_mount_hp.clamp(15, 25);
+                if hp > finish_hp && !n.is_entity_dead(victim) {
+                    n.set_entity_health(victim, finish_hp);
+                    opp.last_hp = finish_hp;
                 }
             }
         }
@@ -1433,6 +1489,7 @@ impl CombatEngine {
         player_pos: Vec3,
         weapon_class: MeleeClass,
         player_in_melee: bool,
+        in_limb_break: bool,
         cfg: Settings,
         now_ms: u32,
     ) {
@@ -1500,6 +1557,7 @@ impl CombatEngine {
                         max_hp,
                         dead,
                         ragdoll,
+                        in_limb_break,
                         weapon_class,
                         cfg,
                         now_ms,
@@ -1537,6 +1595,7 @@ impl CombatEngine {
 
                 let is_rocked = cfg.rocked_stagger
                     && allow_ai_rules
+                    && !opp.limb_broken
                     && opp.rocked_until_ms != 0
                     && opp.rocked_until_ms.wrapping_sub(now_ms) < 0x8000_0000;
                 let low_hp = post_hp > 0 && (post_hp as f32) <= (opp.max_hp as f32) * 0.35;
@@ -1622,6 +1681,7 @@ impl CombatEngine {
         max_hp: i32,
         dead: bool,
         ragdoll: bool,
+        in_limb_break: bool,
         weapon_class: MeleeClass,
         cfg: Settings,
         now_ms: u32,
@@ -1632,16 +1692,36 @@ impl CombatEngine {
         }
 
         let bone = n.get_ped_last_damage_bone(victim);
-        let head_hit = bone.is_none_or(|b| b == BONE_HEAD || b == BONE_NECK);
+        let head_hit = bone.is_none_or(is_head_or_neck_bone);
 
-        let (hits_taken, head_hits, is_human, is_spared) =
+        // Never heal or override an opponent who is writhing / incapacitated / critically injured
+        // (e.g. from an arm break or takedown) — otherwise healing them back up cancels the writhe
+        // state and lets them stand back up as if their arm was never broken.
+        let hs = n.get_ped_health_state(victim);
+        let in_takedown = in_limb_break
+            || n.is_ped_performing_melee_action(player, melee_action_mask::TAKEDOWN, 0);
+        let writhing_or_incap = in_takedown
+            || n.is_ped_in_writhe(victim)
+            || n.is_incapacitated(victim)
+            || hs >= health_state::CRITICALLY_INJURED;
+
+        let (hits_taken, head_hits, is_human, is_spared, limb_broken) =
             if let Some(opp) = self.opponents.get_mut(&victim) {
                 opp.hits_taken = opp.hits_taken.saturating_add(1);
                 if head_hit {
                     opp.head_hits = opp.head_hits.saturating_add(1);
                 }
+                if in_takedown || n.is_ped_in_writhe(victim) {
+                    opp.limb_broken = true;
+                }
                 opp.last_hit_ms = now_ms;
-                (opp.hits_taken, opp.head_hits, opp.is_human, opp.is_spared)
+                (
+                    opp.hits_taken,
+                    opp.head_hits,
+                    opp.is_human,
+                    opp.is_spared,
+                    opp.limb_broken,
+                )
             } else {
                 return;
             };
@@ -1652,8 +1732,7 @@ impl CombatEngine {
         );
 
         // Early-hit HP floor: prevent 1-2 hit KOs on the first `min_hits_before_ko` strikes
-        // WITHOUT blocking normal melee combo branches (avoids any fighting pause).
-        // Also guards prolonged blade fights even if `scale_blade_weapons` is off.
+        // WITHOUT blocking normal melee combo branches or cancelling arm-break/writhe states.
         let weapon_guarded = match weapon_class {
             MeleeClass::Unarmed | MeleeClass::Knuckles => cfg.scaling_enabled,
             MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => {
@@ -1671,6 +1750,8 @@ impl CombatEngine {
         };
         if min_hits_floor > 0
             && weapon_guarded
+            && !limb_broken
+            && !writhing_or_incap
             && !(cfg.spare_story_peds && is_spared)
             && is_human
             && !dead
@@ -1683,8 +1764,14 @@ impl CombatEngine {
             }
         }
 
-        // Training mode: refund non-fatal damage on sparring opponent.
-        if cfg.training_mode && !dead && cur_hp > 0 && drop > 0 {
+        // Training mode: refund non-fatal damage on sparring opponent (skip broken-arm writhe).
+        if cfg.training_mode
+            && !limb_broken
+            && !writhing_or_incap
+            && !dead
+            && cur_hp > 0
+            && drop > 0
+        {
             let floor = (max_hp / 4).max(40);
             let refunded = (cur_hp + ((drop as f32) * 0.85).round() as i32)
                 .max(floor)
@@ -1765,9 +1852,10 @@ impl CombatEngine {
         }
 
         // Rocked / Concussed Euphoria stagger + Guard-Break window after stacked head strikes or
-        // heavy low-HP damage.
+        // heavy low-HP damage (skip during/after arm breaks or writhe so we don't disrupt writhe).
         let low_hp = cur_hp > 0 && (cur_hp as f32) <= (max_hp as f32) * 0.40;
-        let can_affect_ai = !dead && !(cfg.spare_story_peds && is_spared);
+        let can_affect_ai =
+            !dead && !limb_broken && !writhing_or_incap && !(cfg.spare_story_peds && is_spared);
         if cfg.rocked_stagger
             && can_affect_ai
             && !ragdoll
@@ -2091,12 +2179,14 @@ impl CombatEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_player_damage_scale(
         &mut self,
         n: TitleNatives,
         player: EntityHandle,
         melee_target: EntityHandle,
         weapon_class: MeleeClass,
+        in_limb_break: bool,
         cfg: Settings,
         now_ms: u32,
     ) {
@@ -2119,14 +2209,16 @@ impl CombatEngine {
                 .get(&melee_target)
                 .is_some_and(|o| !o.is_human || (cfg.spare_story_peds && o.is_spared));
 
-        let desired = if target_spared {
+        // Let arm/leg breaks use authentic 100% vanilla damage so they trigger the title's natural
+        // broken-limb writhe threshold instead of getting scaled down to 10%.
+        let desired = if target_spared || in_limb_break {
             1.0
         } else if self.ground_pound.should_protect(
             cfg.ground_pound_mode,
             cfg.ground_pound_hits,
             now_ms,
         ) {
-            0.08
+            0.05
         } else {
             self.combo.desired_scale(cfg)
         };
@@ -2241,6 +2333,8 @@ impl CombatEngine {
             .ground_pound
             .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms)
         {
+            desired.push(adf::KNOCKOUT);
+            desired.push(adf::KNOCKOUT_MELEE);
             desired.push(adf::KNOCKOUT_GRAPPLE);
             if self.ground_pound.should_hold_release_flag(
                 cfg.ground_pound_mode,

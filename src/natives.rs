@@ -240,11 +240,21 @@ pub const DAMAGE_PACK_BODY_ZONES: [u32; 6] = [
     0xF54F_8E33, // RightLeg
 ];
 
-/// Common bone tag IDs (`SKEL_Head`, `SKEL_Neck_1`, `SKEL_Spine3`).
-pub const BONE_HEAD: u32 = 0x796E;
-pub const BONE_NECK: u32 = 0x9995;
-pub const BONE_SPINE3: u32 = 0x60F2;
+/// Verified 1.0.2.1 32-bit JOAAT skeleton bone hashes (`GET_PED_LAST_DAMAGE_BONE`,
+/// `GET_ENTITY_BONE_INDEX_BY_NAME`, `_SET_BLEEDING_WOUND_EFFECT_ON_PED`).
+pub const BONE_HEAD: u32 = joaat(b"SKEL_Head");
+pub const BONE_NECK_1: u32 = joaat(b"SKEL_Neck_1");
+pub const BONE_NECK0: u32 = joaat(b"SKEL_Neck0");
+pub const BONE_NECK1: u32 = joaat(b"SKEL_Neck1");
+pub const BONE_SPINE3: u32 = joaat(b"SKEL_Spine3");
+pub const BONE_L_FOOT: u32 = joaat(b"SKEL_L_Foot");
+pub const BONE_R_FOOT: u32 = joaat(b"SKEL_R_Foot");
+pub const BONE_ROOT: u32 = joaat(b"SKEL_ROOT");
 pub const INVALID_DAMAGE_BONE: u32 = 0x6686_685C;
+
+pub const fn is_head_or_neck_bone(bone: u32) -> bool {
+    matches!(bone, BONE_HEAD | BONE_NECK_1 | BONE_NECK0 | BONE_NECK1)
+}
 
 /// Verified melee weapon hashes from 1.0.2.1 `weapons.tsv` and melee catalog.
 pub mod weapon_hash {
@@ -532,6 +542,8 @@ mod hash {
     pub const IS_ENTITY_ON_FIRE: u64 = 0x31DA_83C1_E428_3C8E;
     pub const IS_ENTITY_A_MISSION_ENTITY: u64 = 0xB24B_442E_EC7E_6F09;
     pub const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x5F70_9C16_F2C4_A451;
+    pub const GET_ENTITY_BONE_INDEX_BY_NAME: u64 = 0x3893_EDB1_4535_7016;
+    pub const GET_WORLD_POSITION_OF_ENTITY_BONE: u64 = 0xCB97_E35A_7D30_5AF1;
     pub const HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_WITH_DAMAGE_TYPE: u64 = 0x887F_389D_DD2C_D743;
     pub const SET_ENTITY_VULNERABLE_TO_EXECUTION: u64 = 0x08AD_EC6B_6C8D_F312;
 
@@ -543,10 +555,10 @@ mod hash {
     pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
     pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
     pub const IS_INCAPACITATED: u64 = 0x8DB9_81B6_7C2A_6B29;
+    pub const IS_PED_IN_WRITHE: u64 = 0xD918_29BF_2149_2ADE;
     pub const GET_PED_HEALTH_STATE: u64 = 0x7B47_46AD_264E_F619;
     pub const WAS_PED_KNOCKED_OUT: u64 = 0x1531_12DE_9E89_808C;
     pub const GET_PED_LAST_DAMAGE_BONE: u64 = 0x4261_5B63_28A6_9F09;
-    pub const GET_PED_BONE_COORDS: u64 = 0xBF17_94B1_E83F_8039;
     pub const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
     pub const IS_WEAPON_MELEE_WEAPON: u64 = 0x2BDF_BF25_6A6C_7C23;
     pub const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
@@ -821,6 +833,10 @@ impl TitleNatives {
         ped.is_valid() && self.call_bool(hash::IS_INCAPACITATED, &[ped.lo, ped.hi, 0, 0])
     }
 
+    pub fn is_ped_in_writhe(&self, ped: EntityHandle) -> bool {
+        ped.is_valid() && self.call_bool(hash::IS_PED_IN_WRITHE, &[ped.lo, ped.hi])
+    }
+
     pub fn get_ped_health_state(&self, ped: EntityHandle) -> u32 {
         if !ped.is_valid() {
             return health_state::DEAD;
@@ -842,31 +858,42 @@ impl TitleNatives {
             hash::GET_PED_LAST_DAMAGE_BONE,
             &[ped.lo, ped.hi, (&raw mut bone) as usize as u64],
         );
-        if ok && bone != 0 && bone != INVALID_DAMAGE_BONE {
+        if ok && bone != 0 && bone != INVALID_DAMAGE_BONE && bone != BONE_ROOT {
             Some(bone)
         } else {
             None
         }
     }
 
-    pub fn get_ped_bone_coords(
-        &self,
-        ped: EntityHandle,
-        bone_id: u32,
-        offset: Vec3,
-    ) -> Option<Vec3> {
-        if !ped.is_valid() {
+    /// Resolves a 32-bit `joaat("SKEL_*")` bone hash to its world-space position via the verified
+    /// 1.0.2.1 `GET_ENTITY_BONE_INDEX_BY_NAME` -> `GET_WORLD_POSITION_OF_ENTITY_BONE` pair.
+    pub fn get_bone_world_pos(&self, ped: EntityHandle, bone_hash: u32) -> Option<Vec3> {
+        if !ped.is_valid() || bone_hash == 0 {
             return None;
         }
-        let off = offset.to_slots();
-        // Verified 5-slot call -> 2-slot Vec3 return in c_4bb68f0.c (`4bcbf70`)
-        unsafe {
+        let idx = self.call_i32(
+            hash::GET_ENTITY_BONE_INDEX_BY_NAME,
+            &[ped.lo, ped.hi, u64::from(bone_hash)],
+        )?;
+        if idx < 0 {
+            return None;
+        }
+        let pos = unsafe {
             self.n.call::<2>(
-                hash::GET_PED_BONE_COORDS,
-                &[ped.lo, ped.hi, u64::from(bone_id), off[0], off[1]],
+                hash::GET_WORLD_POSITION_OF_ENTITY_BONE,
+                &[ped.lo, ped.hi, u64::from(idx as u32)],
             )
         }
-        .map(|r| Vec3::from_slots(r[0], r[1]))
+        .map(|r| Vec3::from_slots(r[0], r[1]))?;
+        if pos.x.is_finite()
+            && pos.y.is_finite()
+            && pos.z.is_finite()
+            && (pos.x != 0.0 || pos.y != 0.0 || pos.z != 0.0)
+        {
+            Some(pos)
+        } else {
+            None
+        }
     }
 
     pub fn get_selected_ped_weapon(&self, ped: EntityHandle) -> u32 {
@@ -1683,6 +1710,7 @@ const K_INVALID_PED: u32 = 0x1FFFF;
 pub struct ActiveMeleeAction {
     pub hash: u32,
     pub is_stomp: bool,
+    pub is_limb_break: bool,
 }
 
 pub struct PedPoolReader {
@@ -1749,10 +1777,15 @@ impl PedPoolReader {
             return None;
         }
         let hash = unsafe { mem.read_val::<u32>(action_ptr + 0x10)? };
+        let flags_78 = unsafe { mem.read_val::<u8>(action_ptr + 0x78)? };
+        let flags_7e = unsafe { mem.read_val::<u8>(action_ptr + 0x7E)? };
         let flags_80 = unsafe { mem.read_val::<u8>(action_ptr + 0x80)? };
         Some(ActiveMeleeAction {
             hash,
+            // bit 69 = AT_STOMP (+0x80 & 0x20)
             is_stomp: (flags_80 & 0x20) != 0,
+            // bit 2 = AT_ARM_GRAB (+0x78 & 0x04), bit 52 = AT_LEG_GRAB (+0x7E & 0x10)
+            is_limb_break: (flags_78 & 0x04) != 0 || (flags_7e & 0x10) != 0,
         })
     }
 
