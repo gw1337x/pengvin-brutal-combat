@@ -620,6 +620,7 @@ pub(crate) mod hash {
     pub const SET_MELEE_TRIGGER_RANGE: u64 = 0x49BF_8B0B_044F_142F;
     pub const SET_MELEE_ACTION: u64 = 0xC8E3_8BF8_3B75_0BDF;
     pub const PERSCHAR_FROM_PED: u64 = 0xC2AF_EF69_CD5E_1C47;
+    pub const PERSCHAR_INFO_HASH: u64 = 0xE14D_40F7_F7B2_B95D;
     pub const MAKEUP_WEAR: u64 = 0xB21E_AEEC_FFE1_B337;
     pub const HAIR_WETNESS: u64 = 0x1012_8FD6_A87E_E4A5;
     pub const SET_MODIFIER: u64 = 0xDF6B_189F_EBC2_F881;
@@ -2355,19 +2356,26 @@ impl PlayerReach {
 
 impl TitleNatives {
     pub fn set_melee_only(&self, ped: EntityHandle, enabled: bool) -> bool {
-        self.call_void(hash::SET_MELEE_ONLY, &[ped.lo, ped.hi, enabled.into()])
+        self.does_entity_exist(ped)
+            && self.call_void(hash::SET_MELEE_ONLY, &[ped.lo, ped.hi, enabled.into()])
     }
 
     pub fn wear_makeup(&self, host: Host, player: EntityHandle) {
-        // This native takes a persistent character and a rank. An unknown rank
+        // The native takes a 32-bit persistent character info hash and a rank. An unknown rank
         // falls back to clean, so check the live wear levels before requesting it.
         if host.title_timestamp() != K_BUILD_STAMP || host.title_base() <= 0x10000 {
             return;
         }
         let id = self.call_handle(hash::PERSCHAR_FROM_PED, &[player.lo, player.hi]);
-        if id.lo as u32 == 0 {
+        if !id.is_valid() {
             return;
         }
+        let Some(info) = self
+            .call_u32(hash::PERSCHAR_INFO_HASH, &[id.lo, id.hi])
+            .filter(|&v| v != 0)
+        else {
+            return;
+        };
         let mem = host.memory();
         let table = host.title_base() + 0x078A_BA48;
         let Some(pairs) = (unsafe { mem.read_val::<usize>(table) }).filter(|&p| p > 0x10000) else {
@@ -2379,7 +2387,7 @@ impl TitleNatives {
         for i in 0..usize::from(count) {
             if let Some([key, 1]) = unsafe { mem.read_val::<[u32; 2]>(pairs + i * 8) } {
                 if key != 0 && key != 0x44E2_1C90 {
-                    self.call_void(hash::MAKEUP_WEAR, &[id.lo, id.hi, 1]);
+                    self.call_void(hash::MAKEUP_WEAR, &[info.into(), 1]);
                 }
                 break;
             }
@@ -2449,12 +2457,16 @@ impl Concussion {
     }
 
     pub fn tick(&mut self, host: Host, n: TitleNatives, now: u32, enable: bool) {
-        if !enable {
+        if !enable || self.last_hit.is_some_and(|at| now.wrapping_sub(at) > 3500) {
             self.last_hit = None;
         }
         let Some((index, start)) = self.pulse else {
             return;
         };
+        // On shutdown release bookkeeping even if the native context has gone away.
+        if !enable {
+            self.pulse = None;
+        }
         let Some(current) = n.call_i32(hash::MODIFIER_INDEX, &[]) else {
             return;
         };

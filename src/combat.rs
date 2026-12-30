@@ -956,14 +956,14 @@ impl CombatEngine {
         // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
         self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
 
-        // 6. Training mode: compensate non-fatal melee damage taken by the player.
-        self.update_player_training(host, n, player, cfg, now_ms);
-
-        // 7. Refresh nearby opponent candidates (melee target + periodic bounded PedPool scan).
+        // 6. Include newly engaged attackers before attributing damage to the player.
         let Some(player_pos) = n.get_entity_coords(player, true) else {
             return;
         };
         self.refresh_candidates(host, n, player, player_pos, melee_target, now_ms);
+
+        // 7. Head-hit feedback and training mode damage refunds.
+        self.update_player_training(host, n, player, cfg, now_ms);
 
         // 8. Engine-native ground-stab / ground-chop / 1-hand blunt ground-blow table swap
         //    (replaces stomp CMeleeAction bodies while holding a matching weapon, with corpse
