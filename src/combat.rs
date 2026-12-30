@@ -509,7 +509,6 @@ pub struct CombatEngine {
     ground_pound: GroundPoundTracker,
     last_stomp_swap_ms: u32,
     last_grapple_assist_ms: u32,
-    last_limb_break_ms: u32,
     stomp_cycle: usize,
     opponents: HashMap<EntityHandle, TrackedOpponent>,
     nearby_buf: Vec<EntityHandle>,
@@ -539,7 +538,6 @@ impl CombatEngine {
             ground_pound: GroundPoundTracker::default(),
             last_stomp_swap_ms: 0,
             last_grapple_assist_ms: 0,
-            last_limb_break_ms: 0,
             stomp_cycle: 0,
             opponents: HashMap::new(),
             nearby_buf: Vec::with_capacity(32),
@@ -821,14 +819,6 @@ impl CombatEngine {
         let melee_target = n.get_melee_target_for_ped(player);
         let is_grappling = n.get_ped_is_grappling(player);
         let active_action = self.pool.active_melee_action(host, player);
-        let active_limb_break = active_action.is_some_and(|a| a.is_limb_break)
-            || n.is_ped_performing_melee_action(player, melee_action_mask::TAKEDOWN, 0);
-        if active_limb_break {
-            self.last_limb_break_ms = now_ms;
-        }
-        let in_limb_break = active_limb_break
-            || (self.last_limb_break_ms != 0
-                && now_ms.wrapping_sub(self.last_limb_break_ms) <= 1500);
 
         // 5. Global modifiers: AI damage, stamina, brawl speech overrides, env ranges, player style.
         self.update_global_modifiers(host, n, player, cfg, in_melee || is_grappling);
@@ -862,8 +852,17 @@ impl CombatEngine {
             self.update_grapple_assist(host, n, player, player_pos, melee_target, cfg, now_ms);
         }
 
-        // 10. Continuing ground-and-pound state tracking (Off / Extended / Infinite).
-        self.update_ground_pound(host, n, player, melee_target, is_grappling, cfg, now_ms);
+        // 10. Continuing ground-and-pound & mounted knife-stab tracking (Off / Extended / Infinite).
+        self.update_ground_pound(
+            host,
+            n,
+            player,
+            melee_target,
+            is_grappling,
+            weapon_class,
+            cfg,
+            now_ms,
+        );
 
         // 11. Process tracked opponents (confirmed melee hits, injuries, Euphoria, AI, knockdowns).
         self.process_opponents(
@@ -873,22 +872,13 @@ impl CombatEngine {
             player_pos,
             weapon_class,
             in_melee || is_grappling,
-            in_limb_break,
             cfg,
             now_ms,
         );
 
         // 12. Apply outgoing melee damage scaling (AFTER reading last frame's damage so damage is
         //     never measured against the next frame's scale).
-        self.update_player_damage_scale(
-            n,
-            player,
-            melee_target,
-            weapon_class,
-            in_limb_break,
-            cfg,
-            now_ms,
-        );
+        self.update_player_damage_scale(n, player, melee_target, weapon_class, cfg, now_ms);
 
         // 13. Sync owned `ADF_*` flags on player (prolonged blades, prevent disarm, fighting style
         //     rules, hyper-env brawling, ground-and-pound knockout/release control).
@@ -1328,6 +1318,7 @@ impl CombatEngine {
         player: EntityHandle,
         melee_target: EntityHandle,
         is_grappling: bool,
+        weapon_class: MeleeClass,
         cfg: Settings,
         now_ms: u32,
     ) {
@@ -1418,16 +1409,20 @@ impl CombatEngine {
                 }
                 return;
             }
-            // Wait until the mounted victim is actually knocked out before engaging post-KO
-            // continuing ground-and-pound (unless extending standing clinches explicitly).
-            let victim_ko = n.was_ped_knocked_out(victim)
-                || n.get_ped_health_state(victim) == health_state::KNOCKED_OUT;
-            if is_mounted && !victim_ko {
+            // For unarmed/blunt mounts, wait until the mounted victim is actually knocked out
+            // before engaging post-KO continuing ground-and-pound (so Phase 1 awake counters & KO
+            // stay completely vanilla). For mounted blade stabs (`ground_stabs`), knives are
+            // lethal and skip `HS_KnockedOut`, so engage immediately on mount before the first
+            // lethal stab lands (release button still exits anytime; Extended mode finishes cleanly).
+            let hs = n.get_ped_health_state(victim);
+            let cur_hp = n.get_entity_health(victim);
+            let victim_ko = n.was_ped_knocked_out(victim) || hs == health_state::KNOCKED_OUT;
+            let mounted_blade_ready = weapon_class.is_blade() && cfg.ground_stabs;
+            if is_mounted && !victim_ko && !mounted_blade_ready {
                 return;
             }
-            let pre_hp = n.get_entity_health(victim);
             self.ground_pound.enter(victim, now_ms);
-            self.ground_pound.pre_mount_hp = pre_hp;
+            self.ground_pound.pre_mount_hp = cur_hp;
         }
 
         let grapple_state = n.get_ped_grapple_state(player);
@@ -1490,7 +1485,6 @@ impl CombatEngine {
         player_pos: Vec3,
         weapon_class: MeleeClass,
         player_in_melee: bool,
-        in_limb_break: bool,
         cfg: Settings,
         now_ms: u32,
     ) {
@@ -1558,7 +1552,6 @@ impl CombatEngine {
                         max_hp,
                         dead,
                         ragdoll,
-                        in_limb_break,
                         weapon_class,
                         cfg,
                         now_ms,
@@ -1675,7 +1668,6 @@ impl CombatEngine {
         max_hp: i32,
         dead: bool,
         ragdoll: bool,
-        in_limb_break: bool,
         weapon_class: MeleeClass,
         cfg: Settings,
         now_ms: u32,
@@ -1688,16 +1680,10 @@ impl CombatEngine {
         let bone = n.get_ped_last_damage_bone(victim);
         let head_hit = bone.is_none_or(is_head_or_neck_bone);
 
-        // Never heal or override an opponent who is writhing / incapacitated / critically injured
-        // (e.g. from an arm break or takedown) — otherwise healing them back up cancels the writhe
-        // state and lets them stand back up as if their arm was never broken.
-        let hs = n.get_ped_health_state(victim);
-        let in_takedown = in_limb_break
-            || n.is_ped_performing_melee_action(player, melee_action_mask::TAKEDOWN, 0);
-        let writhing_or_incap = in_takedown
-            || n.is_ped_in_writhe(victim)
-            || n.is_incapacitated(victim)
-            || hs >= health_state::CRITICALLY_INJURED;
+        // Only skip early-hit healing when the victim has ACTUALLY entered writhe/incapacitation
+        // (e.g. holding a broken arm) — never bypass damage scaling or early-hit protection on
+        // throws/takedowns (like Ippon throws) so fights stay long and never 1-shot KO.
+        let writhing_or_incap = n.is_ped_in_writhe(victim) || n.is_incapacitated(victim);
 
         let (hits_taken, head_hits, is_human, is_spared, limb_broken) =
             if let Some(opp) = self.opponents.get_mut(&victim) {
@@ -1705,7 +1691,7 @@ impl CombatEngine {
                 if head_hit {
                     opp.head_hits = opp.head_hits.saturating_add(1);
                 }
-                if in_takedown || n.is_ped_in_writhe(victim) {
+                if writhing_or_incap {
                     opp.limb_broken = true;
                 }
                 opp.last_hit_ms = now_ms;
@@ -2168,21 +2154,24 @@ impl CombatEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn update_player_damage_scale(
         &mut self,
         n: TitleNatives,
         player: EntityHandle,
         melee_target: EntityHandle,
         weapon_class: MeleeClass,
-        in_limb_break: bool,
         cfg: Settings,
         now_ms: u32,
     ) {
+        let gp_protect =
+            self.ground_pound
+                .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms);
         let weapon_scales = match weapon_class {
             MeleeClass::Unarmed | MeleeClass::Knuckles => true,
             MeleeClass::LightBlunt | MeleeClass::HeavyBlunt => cfg.scale_blunt_weapons,
-            MeleeClass::LightBlade | MeleeClass::HeavyBlade => cfg.scale_blade_weapons,
+            MeleeClass::LightBlade | MeleeClass::HeavyBlade => {
+                cfg.scale_blade_weapons || gp_protect
+            }
             MeleeClass::None => false,
         };
 
@@ -2198,15 +2187,9 @@ impl CombatEngine {
                 .get(&melee_target)
                 .is_some_and(|o| !o.is_human || (cfg.spare_story_peds && o.is_spared));
 
-        // Let arm/leg breaks use authentic 100% vanilla damage so they trigger the title's natural
-        // broken-limb writhe threshold instead of getting scaled down to 10%.
-        let desired = if target_spared || in_limb_break {
+        let desired = if target_spared {
             1.0
-        } else if self.ground_pound.should_protect(
-            cfg.ground_pound_mode,
-            cfg.ground_pound_hits,
-            now_ms,
-        ) {
+        } else if gp_protect {
             0.05
         } else {
             self.combo.desired_scale(cfg)

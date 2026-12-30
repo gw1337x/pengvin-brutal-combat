@@ -460,17 +460,24 @@ impl Vec3 {
 }
 
 /// 0x50-byte parameter block consumed by `TASK::TASK_PUT_PED_DIRECTLY_INTO_MELEE`
-/// (`0x789001C6E3932EB5`, verified in `c_44c12c0.c:26381` & `c_379c990.c:34330`).
+/// (`0x789001C6E3932EB5`, verified in `c_44c12c0.c:26381` & `c_379c990.c:34343`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct PutPedDirectlyIntoMeleeParams {
-    pub actor: EntityHandle,  // +0x00
-    pub target: EntityHandle, // +0x10
-    pub way: u8,              // +0x20
-    pub immediate: u8,        // +0x21
-    pub pad22: u16,           // +0x22
-    pub action_hash: u32,     // +0x24
-    pub reserved: [u32; 10],  // +0x28..0x50
+    pub actor: EntityHandle,      // +0x00
+    pub target: EntityHandle,     // +0x10
+    pub way: u8,                  // +0x20
+    pub immediate: u8,            // +0x21
+    pub pad22: u16,               // +0x22
+    pub action_hash: u32,         // +0x24
+    pub wrapper_flags: u32,       // +0x28
+    pub override_f0: f32,         // +0x2C (-1.0 default)
+    pub override_f1: f32,         // +0x30 (-1.0 default)
+    pub reserved34: u32,          // +0x34
+    pub branch_timeout_sec: f32,  // +0x38
+    pub desired_tag_hash: u32,    // +0x3C
+    pub approach_move_flags: u32, // +0x40
+    pub reserved44: [u32; 3],     // +0x44..0x50
 }
 
 const _: () = assert!(size_of::<PutPedDirectlyIntoMeleeParams>() == 0x50);
@@ -1059,7 +1066,14 @@ impl TitleNatives {
             immediate: 1,
             pad22: 0,
             action_hash,
-            reserved: [0; 10],
+            wrapper_flags: 0,
+            override_f0: -1.0,
+            override_f1: -1.0,
+            reserved34: 0,
+            branch_timeout_sec: 0.0,
+            desired_tag_hash: 0,
+            approach_move_flags: 0,
+            reserved44: [0; 3],
         };
         self.call_void(
             hash::TASK_PUT_PED_DIRECTLY_INTO_MELEE,
@@ -1686,7 +1700,6 @@ const K_INVALID_PED: u32 = 0x1FFFF;
 pub struct ActiveMeleeAction {
     pub hash: u32,
     pub is_stomp: bool,
-    pub is_limb_break: bool,
 }
 
 pub struct PedPoolReader {
@@ -1753,15 +1766,11 @@ impl PedPoolReader {
             return None;
         }
         let hash = unsafe { mem.read_val::<u32>(action_ptr + 0x10)? };
-        let flags_78 = unsafe { mem.read_val::<u8>(action_ptr + 0x78)? };
-        let flags_7e = unsafe { mem.read_val::<u8>(action_ptr + 0x7E)? };
         let flags_80 = unsafe { mem.read_val::<u8>(action_ptr + 0x80)? };
         Some(ActiveMeleeAction {
             hash,
             // bit 69 = AT_STOMP (+0x80 & 0x20)
             is_stomp: (flags_80 & 0x20) != 0,
-            // bit 2 = AT_ARM_GRAB (+0x78 & 0x04), bit 52 = AT_LEG_GRAB (+0x7E & 0x10)
-            is_limb_break: (flags_78 & 0x04) != 0 || (flags_7e & 0x10) != 0,
         })
     }
 
