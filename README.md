@@ -20,7 +20,7 @@ Standalone pure-PengVIn melee combat overhaul (ABI v1.6, zero VISE dependency) d
 - **Extended Reach** gives the player a 3 m target range and a 2.1 m strike trigger during melee. **Ruthless Bosses** allows boss and Relentless Aggro fighters to finish downed targets.
 - **Concussion Pulse** fades over 700 ms after two confirmed melee head or neck hits within 3.5 seconds. It yields to existing script grading and transitions.
 - **Sweaty Hair** follows Fight Sweat. **Player Makeup Wear** asks the title for the first wear level on a head hit. This cosmetic change can persist. Leave it off if using Persistent Makeup.
-- **Experimental Brawl Moves** uses the title’s action table on build 1.0.2.1. Tap **H** during an unarmed fight to request a grapple wall slam or cycle through available standing ledge kicks, shoves and object slaps. The title can decline an action. Try near a wall, ledge or prop. H also controls Toucan HUD, Homestead and OfHorse.
+- **Experimental Brawl Moves** uses the title’s action table on build 1.0.2.1. With Standard rules and Training off, tap **H** during an unarmed fight to request a grapple wall slam or cycle through available standing ledge kicks, shoves and object slaps. The title can decline an action. Try near a wall, ledge or prop. H also controls Toucan HUD, Homestead and OfHorse.
 
 The new switches default to off. Choose **Vanilla** before engaging new fighters to leave their profiles alone. An already assigned AI profile can last for that opponent’s lifetime.
 

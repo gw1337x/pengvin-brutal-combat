@@ -675,7 +675,8 @@ mod hash {
     pub const GET_COMBAT_FLOAT: u64 = 0xFAF7_F6F5_AD20_075E;
     pub const SET_COMBAT_FLOAT: u64 = 0xBE12_67E3_00BE_4B4E;
     pub const SET_PED_COMBAT_INFO: u64 = 0x6590_6998_C42C_E8FF;
-    pub const SET_PED_FLEE_ATTRIBUTES: u64 = 0x8371_2836_8F5D_2EEC;
+    pub const GET_PED_COMBAT_MOVEMENT: u64 = 0x0351_4C0A_2156_DBED;
+    pub const GET_PED_COMBAT_RANGE: u64 = 0x2471_D05F_0626_080D;
     pub const SET_PED_COMBAT_MOVEMENT: u64 = 0x6504_2FA8_B263_5EFF;
     pub const SET_PED_COMBAT_RANGE: u64 = 0x4DC1_B684_C39F_98B8;
 }
@@ -1619,14 +1620,13 @@ impl TitleNatives {
         );
     }
 
-    pub fn set_ped_flee_attributes(&self, ped: EntityHandle, mask: u32, enable: bool) {
-        if !ped.is_valid() {
-            return;
-        }
-        self.call_void(
-            hash::SET_PED_FLEE_ATTRIBUTES,
-            &[ped.lo, ped.hi, u64::from(mask), u64::from(enable)],
-        );
+    pub fn combat_movement(&self, h: EntityHandle) -> Option<i32> {
+        self.call_i32(hash::GET_PED_COMBAT_MOVEMENT, &[h.lo, h.hi])
+            .filter(|v| (0..=3).contains(v))
+    }
+    pub fn combat_range(&self, h: EntityHandle) -> Option<i32> {
+        self.call_i32(hash::GET_PED_COMBAT_RANGE, &[h.lo, h.hi])
+            .filter(|v| (0..=3).contains(v))
     }
 
     pub fn set_ped_combat_movement(&self, ped: EntityHandle, movement: i32) {
@@ -2486,8 +2486,10 @@ pub struct BrawlMoves {
 impl BrawlMoves {
     const BITS: [usize; 4] = [36, 50, 51, 59];
 
-    fn eligible(flags: u64, bit: usize) -> bool {
-        flags & (1 << bit) != 0 && flags & ((1 << 22) | (1 << 62)) == 0
+    fn eligible(words: [u32; 3], bit: usize) -> bool {
+        // Action tags occupy 81 bits. Exclude finishers, stealth and victim actions.
+        let has = |i: usize| words[i / 32] & (1 << (i % 32)) != 0;
+        has(bit) && ![5, 22, 49, 62, 68, 69, 71, 74, 80].into_iter().any(has)
     }
 
     pub fn scan(&mut self, host: Host, table: &GroundStabTable) -> Option<()> {
@@ -2513,7 +2515,7 @@ impl BrawlMoves {
             {
                 continue;
             }
-            let flags = unsafe { mem.read_val::<u64>(ptr + 0x78)? };
+            let flags = unsafe { mem.read_val::<[u32; 3]>(ptr + 0x78)? };
             for (i, bit) in Self::BITS.iter().enumerate() {
                 if Self::eligible(flags, *bit) {
                     self.found[i].get_or_insert(key);
@@ -2533,7 +2535,7 @@ impl BrawlMoves {
             };
             let Some(key) = self.found[i] else { continue };
             let ptr = table.lookup_move(host, key)?;
-            let flags = unsafe { host.memory().read_val::<u64>(ptr + 0x78)? };
+            let flags = unsafe { host.memory().read_val::<[u32; 3]>(ptr + 0x78)? };
             if Self::eligible(flags, Self::BITS[i]) {
                 return Some(key);
             }
@@ -2556,11 +2558,15 @@ mod brawl_tests {
     #[test]
     fn special_move_mask_excludes_executions_and_targets() {
         for bit in BrawlMoves::BITS {
-            let action = 1u64 << bit;
+            let mut action = [0; 3];
+            action[bit / 32] = 1 << (bit % 32);
             assert!(BrawlMoves::eligible(action, bit));
-            assert!(!BrawlMoves::eligible(action | (1 << 22), bit));
-            assert!(!BrawlMoves::eligible(action | (1 << 62), bit));
-            assert!(!BrawlMoves::eligible(1 << 11, bit));
+            for excluded in [5, 22, 49, 62, 68, 69, 71, 74, 80] {
+                let mut flags = action;
+                flags[excluded / 32] |= 1 << (excluded % 32);
+                assert!(!BrawlMoves::eligible(flags, bit));
+            }
+            assert!(!BrawlMoves::eligible([1 << 11, 0, 0], bit));
         }
     }
 }

@@ -450,9 +450,65 @@ impl StaminaGuard {
 // Per-opponent tracking
 // ---------------------------------------------------------------------------
 
+// Several presets set the same flags. Snapshot each change once, then release
+// the whole set before switching presets or applying another combat profile.
+#[derive(Default)]
 struct SavedCombatTuning {
+    modes: (bool, bool, bool),
     attrs: Vec<(u32, bool)>,
-    floats: Vec<(u32, f32)>,
+    floats: Vec<(u32, f32, f32)>,
+    movement: Option<i32>,
+    range: Option<i32>,
+}
+
+impl SavedCombatTuning {
+    fn apply(
+        &mut self,
+        n: TitleNatives,
+        h: EntityHandle,
+        attrs: &[(u32, bool)],
+        floats: &[(u32, f32)],
+    ) {
+        for &(attr, desired) in attrs {
+            if n.try_combat_attribute(h, attr) == Some(!desired) {
+                self.attrs.push((attr, !desired));
+                n.set_ped_combat_attribute(h, attr, desired);
+            }
+        }
+        for &(idx, desired) in floats {
+            if let Some(prev) = n.get_combat_float(h, idx)
+                && prev.is_finite()
+                && prev != desired
+            {
+                self.floats.push((idx, prev, desired));
+                n.set_combat_float(h, idx, desired);
+            }
+        }
+    }
+
+    fn restore(&mut self, n: TitleNatives, h: EntityHandle) {
+        for (attr, prev) in self.attrs.drain(..) {
+            if n.try_combat_attribute(h, attr) == Some(!prev) {
+                n.set_ped_combat_attribute(h, attr, prev);
+            }
+        }
+        for (idx, prev, desired) in self.floats.drain(..) {
+            if n.get_combat_float(h, idx) == Some(desired) {
+                n.set_combat_float(h, idx, prev);
+            }
+        }
+        if let Some(prev) = self.movement.take()
+            && n.combat_movement(h) == Some(2)
+        {
+            n.set_ped_combat_movement(h, prev);
+        }
+        if let Some(prev) = self.range.take()
+            && n.combat_range(h) == Some(0)
+        {
+            n.set_ped_combat_range(h, prev);
+        }
+        self.modes = (false, false, false);
+    }
 }
 
 struct TrackedOpponent {
@@ -480,9 +536,7 @@ struct TrackedOpponent {
     melee_only_owned: bool,
     execute_owned: bool,
     cadence_applied: AiAttackCadence,
-    fair_saved: Option<SavedCombatTuning>,
-    crowd_saved: Option<SavedCombatTuning>,
-    grapple_saved: Option<Vec<(u32, bool)>>,
+    tuning: SavedCombatTuning,
     flags: FlagOwnership,
     target_flags: FlagOwnership,
     pcf: PcfOwnership,
@@ -723,27 +777,6 @@ impl CombatEngine {
             .clear_all(|f| n.clear_target_action_disable_flag(h, f));
         opp.pcf
             .restore_all(|flag, orig| n.set_ped_config_flag(h, flag, orig));
-        if let Some(saved) = opp.fair_saved.take() {
-            for (attr, val) in saved.attrs {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-            for (idx, val) in saved.floats {
-                n.set_combat_float(h, idx, val);
-            }
-        }
-        if let Some(saved) = opp.crowd_saved.take() {
-            for (attr, val) in saved.attrs {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-            for (idx, val) in saved.floats {
-                n.set_combat_float(h, idx, val);
-            }
-        }
-        if let Some(saved) = opp.grapple_saved.take() {
-            for (attr, val) in saved {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-        }
         Self::release_brawl(n, opp);
         if opp.groggy_applied {
             n.fake_set_ped_loco_injured(h, false, 0.0);
@@ -757,6 +790,7 @@ impl CombatEngine {
 
     fn release_brawl(n: TitleNatives, opp: &mut TrackedOpponent) {
         let h = opp.handle;
+        opp.tuning.restore(n, h);
         if std::mem::take(&mut opp.melee_only_owned) {
             n.set_melee_only(h, false);
         }
@@ -882,7 +916,10 @@ impl CombatEngine {
                 && (in_melee || is_grappling || melee_target.is_valid()),
         );
         self.concussion.tick(host, n, now_ms, cfg.concussion_pulse);
-        if cfg.special_moves {
+        if cfg.special_moves
+            && !cfg.training_mode
+            && cfg.combat_style_mode == CombatStyleMode::Standard
+        {
             let input = host.input();
             let pressed = input.is_key_down(VK_H);
             if self.moves.scan(host, &self.ground_stab_table).is_some()
@@ -1268,9 +1305,7 @@ impl CombatEngine {
                 melee_only_owned: false,
                 execute_owned: false,
                 cadence_applied: AiAttackCadence::Vanilla,
-                fair_saved: None,
-                crowd_saved: None,
-                grapple_saved: None,
+                tuning: SavedCombatTuning::default(),
                 flags: FlagOwnership::default(),
                 target_flags: FlagOwnership::default(),
                 pcf: PcfOwnership::default(),
@@ -1818,8 +1853,8 @@ impl CombatEngine {
             let allow_ai_rules = is_human && !dead && !(cfg.spare_story_peds && is_spared);
             let fighting =
                 allow_ai_rules && (opp_in_melee || n.get_melee_target_for_ped(h) == player);
-            if fighting || (allow_ai_rules && player_in_melee && dist < 6.5) {
-                self.apply_opponent_rules(n, h, cfg, fighting);
+            if fighting {
+                self.apply_opponent_rules(n, h, cfg);
             }
             if let Some(opp) = self.opponents.get_mut(&h) {
                 if !fighting {
@@ -1929,7 +1964,7 @@ impl CombatEngine {
                         desired_pcf.push((pcf::DISABLE_EVASIVE_STEP, true));
                         desired_pcf.push((pcf::DISABLE_STAMINA_REGEN, true));
                     }
-                    if cfg.crowd_brawl_aggression && opp.crowd_saved.is_some() {
+                    if cfg.crowd_brawl_aggression && fighting {
                         desired_pcf.push((pcf::SHOUT_TO_GROUP_ON_PLAYER_MELEE, true));
                         desired_pcf.push((pcf::FORCE_IGNORE_MELEE_ACTIVE_COMBATANT, true));
                         desired_pcf.push((pcf::PREVENT_ALL_MELEE_TAUNTS, true));
@@ -2309,141 +2344,11 @@ impl CombatEngine {
         }
     }
 
-    fn apply_opponent_rules(
-        &mut self,
-        n: TitleNatives,
-        h: EntityHandle,
-        cfg: Settings,
-        fighting: bool,
-    ) {
+    fn apply_opponent_rules(&mut self, n: TitleNatives, h: EntityHandle, cfg: Settings) {
         let Some(opp) = self.opponents.get_mut(&h) else {
             return;
         };
 
-        // Fair Fistfights & Anti-Flee (reversible: snapshots original attributes & floats).
-        if cfg.fair_fistfights {
-            if opp.fair_saved.is_none() {
-                let attr_plan: &[(u32, bool)] = &[
-                    (combat_attr::ALWAYS_EQUIP_BEST_WEAPON, false),
-                    (combat_attr::ALWAYS_FIGHT, true),
-                    (combat_attr::BLOCK_CHANGE_WHILE_INJURED, true),
-                    (combat_attr::CAN_FIGHT_ARMED_WHEN_UNARMED, true),
-                    (combat_attr::DISABLE_FLEE_FROM_COMBAT, true),
-                    (combat_attr::PREFER_MELEE, true),
-                    (combat_attr::ALLOW_PICKUP_BETTER_WEAPONS, false),
-                    (combat_attr::DISABLE_FLEE_FROM_MELEE_ARMED, true),
-                    (combat_attr::INTIMIDATED_WHEN_DISARMED, false),
-                ];
-                let float_plan: &[(u32, f32)] = &[
-                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
-                    (combat_float::WEAPON_PICKUP_CHANCE, 0.0),
-                    (combat_float::ESCALATE_MELEE_WHEN_ATTACKED, 0.0),
-                    (combat_float::ESCALATE_MELEE_WHEN_LOSING, 0.0),
-                    (combat_float::ESCALATE_WHEN_ALLY_DOWNED, 0.0),
-                    (combat_float::ESCALATE_NON_BLADE_VS_UNARMED, 0.0),
-                ];
-                let mut saved_attrs = Vec::with_capacity(attr_plan.len());
-                for &(attr, desired) in attr_plan {
-                    let prev = n.get_ped_combat_attribute(h, attr);
-                    saved_attrs.push((attr, prev));
-                    if prev != desired {
-                        n.set_ped_combat_attribute(h, attr, desired);
-                    }
-                }
-                let mut saved_floats = Vec::with_capacity(float_plan.len());
-                for &(idx, desired) in float_plan {
-                    if let Some(prev) = n.get_combat_float(h, idx) {
-                        saved_floats.push((idx, prev));
-                    }
-                    n.set_combat_float(h, idx, desired);
-                }
-                opp.fair_saved = Some(SavedCombatTuning {
-                    attrs: saved_attrs,
-                    floats: saved_floats,
-                });
-            }
-        } else if let Some(saved) = opp.fair_saved.take() {
-            for (attr, val) in saved.attrs {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-            for (idx, val) in saved.floats {
-                n.set_combat_float(h, idx, val);
-            }
-        }
-
-        // Crowd Dogpile & Street Brawl Aggression (strictly non-spared ambient brawlers).
-        if cfg.crowd_brawl_aggression {
-            if opp.crowd_saved.is_none() {
-                let attr_plan: &[(u32, bool)] = &[
-                    (combat_attr::ALWAYS_FIGHT, true),
-                    (combat_attr::CAN_CHARGE, true),
-                    (combat_attr::DISABLE_FLEE_FROM_COMBAT, true),
-                    (combat_attr::QUIT_WHEN_TARGET_FLEES_FIGHT, false),
-                ];
-                let float_plan: &[(u32, f32)] = &[
-                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
-                    (combat_float::MIN_DISTANCE_TO_TARGET, 1.2),
-                    (combat_float::TRIGGER_CHARGE_TIME_NEAR, 0.75),
-                ];
-                let mut saved_attrs = Vec::with_capacity(attr_plan.len());
-                for &(attr, desired) in attr_plan {
-                    let prev = n.get_ped_combat_attribute(h, attr);
-                    saved_attrs.push((attr, prev));
-                    if prev != desired {
-                        n.set_ped_combat_attribute(h, attr, desired);
-                    }
-                }
-                let mut saved_floats = Vec::with_capacity(float_plan.len());
-                for &(idx, desired) in float_plan {
-                    if let Some(prev) = n.get_combat_float(h, idx) {
-                        saved_floats.push((idx, prev));
-                    }
-                    n.set_combat_float(h, idx, desired);
-                }
-                n.set_ped_flee_attributes(h, 0x7FF, false);
-                n.set_ped_combat_movement(h, 2); // CM_WillAdvance
-                n.set_ped_combat_range(h, 0); // CR_Near
-                opp.crowd_saved = Some(SavedCombatTuning {
-                    attrs: saved_attrs,
-                    floats: saved_floats,
-                });
-            }
-        } else if let Some(saved) = opp.crowd_saved.take() {
-            for (attr, val) in saved.attrs {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-            for (idx, val) in saved.floats {
-                n.set_combat_float(h, idx, val);
-            }
-        }
-
-        // Encourage active brawling tackles/grapples when Ground & Pound is enabled.
-        if cfg.ground_pound_mode != GroundPoundMode::Off {
-            if opp.grapple_saved.is_none() {
-                let plan: &[(u32, bool)] = &[
-                    (combat_attr::PREFER_NOT_TO_TACKLE, false),
-                    (combat_attr::ALLOW_TACKLE_RUNNING, true),
-                    (combat_attr::CAN_CHARGE, true),
-                ];
-                let mut saved = Vec::with_capacity(plan.len());
-                for &(attr, desired) in plan {
-                    let prev = n.get_ped_combat_attribute(h, attr);
-                    saved.push((attr, prev));
-                    if prev != desired {
-                        n.set_ped_combat_attribute(h, attr, desired);
-                    }
-                }
-                opp.grapple_saved = Some(saved);
-            }
-        } else if let Some(saved) = opp.grapple_saved.take() {
-            for (attr, val) in saved {
-                n.set_ped_combat_attribute(h, attr, val);
-            }
-        }
-
-        if !fighting {
-            return;
-        }
         // Tougher Brawler AI profile tier (24 verified 1.0.2.1 combatbehaviour profiles).
         if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla
             && opp.ai_tier_applied != cfg.brawler_ai_tier
@@ -2478,8 +2383,73 @@ impl CombatEngine {
                 BrawlerAiTier::GangSan4San => crate::natives::joaat(b"GANG_SAN4SAN"),
             };
             if profile != 0 {
+                opp.tuning.restore(n, h);
                 n.set_ped_combat_info(h, profile);
                 opp.ai_tier_applied = cfg.brawler_ai_tier;
+            }
+        }
+
+        let modes = (
+            cfg.fair_fistfights,
+            cfg.crowd_brawl_aggression,
+            cfg.ground_pound_mode != GroundPoundMode::Off,
+        );
+        if modes != opp.tuning.modes {
+            let tuning = &mut opp.tuning;
+            tuning.restore(n, h);
+            tuning.modes = modes;
+            if modes.0 {
+                let attr_plan: &[(u32, bool)] = &[
+                    (combat_attr::ALWAYS_EQUIP_BEST_WEAPON, false),
+                    (combat_attr::ALWAYS_FIGHT, true),
+                    (combat_attr::BLOCK_CHANGE_WHILE_INJURED, true),
+                    (combat_attr::CAN_FIGHT_ARMED_WHEN_UNARMED, true),
+                    (combat_attr::DISABLE_FLEE_FROM_COMBAT, true),
+                    (combat_attr::PREFER_MELEE, true),
+                    (combat_attr::ALLOW_PICKUP_BETTER_WEAPONS, false),
+                    (combat_attr::DISABLE_FLEE_FROM_MELEE_ARMED, true),
+                    (combat_attr::INTIMIDATED_WHEN_DISARMED, false),
+                ];
+                let float_plan: &[(u32, f32)] = &[
+                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
+                    (combat_float::WEAPON_PICKUP_CHANCE, 0.0),
+                    (combat_float::ESCALATE_MELEE_WHEN_ATTACKED, 0.0),
+                    (combat_float::ESCALATE_MELEE_WHEN_LOSING, 0.0),
+                    (combat_float::ESCALATE_WHEN_ALLY_DOWNED, 0.0),
+                    (combat_float::ESCALATE_NON_BLADE_VS_UNARMED, 0.0),
+                ];
+                tuning.apply(n, h, attr_plan, float_plan);
+            }
+            if modes.1 {
+                let attr_plan: &[(u32, bool)] = &[
+                    (combat_attr::ALWAYS_FIGHT, true),
+                    (combat_attr::CAN_CHARGE, true),
+                    (combat_attr::DISABLE_FLEE_FROM_COMBAT, true),
+                    (combat_attr::QUIT_WHEN_TARGET_FLEES_FIGHT, false),
+                ];
+                let float_plan: &[(u32, f32)] = &[
+                    (combat_float::CHANCE_LAST_MAN_FLEE, 0.0),
+                    (combat_float::MIN_DISTANCE_TO_TARGET, 1.2),
+                    (combat_float::TRIGGER_CHARGE_TIME_NEAR, 0.75),
+                ];
+                tuning.apply(n, h, attr_plan, float_plan);
+                // No getter for the flee mask. Use the reversible combat attributes above.
+                tuning.movement = n.combat_movement(h).filter(|v| *v != 2);
+                tuning.range = n.combat_range(h).filter(|v| *v != 0);
+                if tuning.movement.is_some() {
+                    n.set_ped_combat_movement(h, 2);
+                }
+                if tuning.range.is_some() {
+                    n.set_ped_combat_range(h, 0);
+                }
+            }
+            if modes.2 {
+                let plan: &[(u32, bool)] = &[
+                    (combat_attr::PREFER_NOT_TO_TACKLE, false),
+                    (combat_attr::ALLOW_TACKLE_RUNNING, true),
+                    (combat_attr::CAN_CHARGE, true),
+                ];
+                tuning.apply(n, h, plan, &[]);
             }
         }
 
