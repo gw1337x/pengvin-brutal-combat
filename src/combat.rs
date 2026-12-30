@@ -94,7 +94,13 @@ impl HitStopState {
         !self.has_triggered || now_ms.wrapping_sub(self.cooldown_until_ms) < 0x8000_0000
     }
 
-    pub fn start(&mut self, now_ms: u32, cfg: Settings, current_script_scale: f32, weight: f32) -> f32 {
+    pub fn start(
+        &mut self,
+        now_ms: u32,
+        cfg: Settings,
+        current_script_scale: f32,
+        weight: f32,
+    ) -> f32 {
         let dur_ms = ((cfg.hitstop_duration_ms as f32) * weight.clamp(0.6, 1.5)).round() as u32;
         let dur_ms = dur_ms.clamp(15, 250);
         let scale = cfg.hitstop_time_scale.clamp(0.05, 0.85);
@@ -658,7 +664,16 @@ impl CombatEngine {
 
         // 8. Ground-stab / ground-chop swap instead of stomping when holding a blade.
         if cfg.ground_stabs && weapon_class.is_blade() {
-            self.update_ground_stabs(host, n, player, player_pos, melee_target, weapon_class, cfg, now_ms);
+            self.update_ground_stabs(
+                host,
+                n,
+                player,
+                player_pos,
+                melee_target,
+                weapon_class,
+                cfg,
+                now_ms,
+            );
         }
 
         // 9. Continuing ground-and-pound state tracking (Off / Extended / Infinite).
@@ -708,7 +723,14 @@ impl CombatEngine {
         }
     }
 
-    fn trigger_hitstop(&mut self, host: Host, n: TitleNatives, cfg: Settings, now_ms: u32, weight: f32) {
+    fn trigger_hitstop(
+        &mut self,
+        host: Host,
+        n: TitleNatives,
+        cfg: Settings,
+        now_ms: u32,
+        weight: f32,
+    ) {
         let cur = n.get_script_time_scale().unwrap_or(1.0);
         if !self.hitstop.can_trigger(now_ms, cfg, cur) {
             return;
@@ -718,7 +740,13 @@ impl CombatEngine {
         n.set_time_scale(scale);
     }
 
-    fn update_global_modifiers(&mut self, n: TitleNatives, player: EntityHandle, cfg: Settings, active_fight: bool) {
+    fn update_global_modifiers(
+        &mut self,
+        n: TitleNatives,
+        player: EntityHandle,
+        cfg: Settings,
+        active_fight: bool,
+    ) {
         if (cfg.ai_melee_damage_scale - 1.0).abs() > 0.01 {
             if self
                 .ai_dmg_applied
@@ -741,7 +769,10 @@ impl CombatEngine {
     fn update_player_training(&mut self, n: TitleNatives, player: EntityHandle, cfg: Settings) {
         let cur_hp = n.get_entity_health(player);
         let max_hp = n.get_entity_max_health(player).max(100);
-        if cfg.training_mode && self.player_last_hp > 0 && cur_hp > 0 && cur_hp < self.player_last_hp
+        if cfg.training_mode
+            && self.player_last_hp > 0
+            && cur_hp > 0
+            && cur_hp < self.player_last_hp
         {
             // Compensate non-fatal melee damage taken while sparring so long sessions stay fun.
             let drop = self.player_last_hp - cur_hp;
@@ -861,8 +892,9 @@ impl CombatEngine {
                     continue;
                 }
                 let hs = n.get_ped_health_state(opp.handle);
-                let downed_or_dead =
-                    hs >= health_state::DOWNED || n.is_ped_ragdoll(opp.handle) || n.is_entity_dead(opp.handle);
+                let downed_or_dead = hs >= health_state::DOWNED
+                    || n.is_ped_ragdoll(opp.handle)
+                    || n.is_entity_dead(opp.handle);
                 if !downed_or_dead {
                     continue;
                 }
@@ -980,7 +1012,10 @@ impl CombatEngine {
                 let state = n.get_ped_grapple_state(player);
                 host.log(
                     LogLevel::Debug,
-                    &format!("Grapple active: state={state} action=0x{action:08X} hits={}", self.ground_pound.hits_landed),
+                    &format!(
+                        "Grapple active: state={state} action=0x{action:08X} hits={}",
+                        self.ground_pound.hits_landed
+                    ),
                 );
             }
         }
@@ -1055,7 +1090,13 @@ impl CombatEngine {
 
             let (prev_hp, max_hp, is_human, is_spared, prev_ragdoll) = {
                 let opp = &self.opponents[&h];
-                (opp.last_hp, opp.max_hp, opp.is_human, opp.is_spared, opp.was_ragdoll)
+                (
+                    opp.last_hp,
+                    opp.max_hp,
+                    opp.is_human,
+                    opp.is_spared,
+                    opp.was_ragdoll,
+                )
             };
 
             // Configure opponent AI / fair fistfights / second-wind KO wake-ups while engaged.
@@ -1073,12 +1114,7 @@ impl CombatEngine {
             let hit_by_player_melee = drop > 0
                 && dist < 4.0
                 && (!on_fire || player_in_melee)
-                && n.has_entity_been_damaged_by_with_type(
-                    h,
-                    player,
-                    DAMAGE_TYPE_MELEE as i32,
-                    250,
-                );
+                && n.has_entity_been_damaged_by_with_type(h, player, DAMAGE_TYPE_MELEE as i32, 250);
 
             if hit_by_player_melee {
                 let is_new_hit = self
@@ -1193,7 +1229,10 @@ impl CombatEngine {
         let ko = dead || n.was_ped_knocked_out(victim);
         let weight = if ko {
             1.35
-        } else if matches!(weapon_class, MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt) {
+        } else if matches!(
+            weapon_class,
+            MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
+        ) {
             1.2
         } else if self.ground_pound.active {
             0.9
@@ -1206,7 +1245,10 @@ impl CombatEngine {
         if cfg.controller_rumble {
             let (dur, freq) = if ko {
                 (170, 235)
-            } else if matches!(weapon_class, MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt) {
+            } else if matches!(
+                weapon_class,
+                MeleeClass::HeavyBlade | MeleeClass::HeavyBlunt
+            ) {
                 (120, 200)
             } else if head_hit {
                 (85, 165)
@@ -1367,7 +1409,8 @@ impl CombatEngine {
         }
 
         // Tougher Brawler AI profile tier.
-        if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla && opp.ai_tier_applied != cfg.brawler_ai_tier
+        if cfg.brawler_ai_tier != BrawlerAiTier::Vanilla
+            && opp.ai_tier_applied != cfg.brawler_ai_tier
         {
             let profile = match cfg.brawler_ai_tier {
                 BrawlerAiTier::Vanilla => 0,
@@ -1413,16 +1456,18 @@ impl CombatEngine {
         // Never weaken melee against spared story peds or animals outside training mode.
         let target_spared = !cfg.training_mode
             && melee_target.is_valid()
-            && self.opponents.get(&melee_target).is_some_and(|o| {
-                !o.is_human || (cfg.spare_story_peds && o.is_spared)
-            });
+            && self
+                .opponents
+                .get(&melee_target)
+                .is_some_and(|o| !o.is_human || (cfg.spare_story_peds && o.is_spared));
 
         let desired = if target_spared {
             1.0
-        } else if self
-            .ground_pound
-            .should_protect(cfg.ground_pound_mode, cfg.ground_pound_hits, now_ms)
-        {
+        } else if self.ground_pound.should_protect(
+            cfg.ground_pound_mode,
+            cfg.ground_pound_hits,
+            now_ms,
+        ) {
             0.15
         } else {
             self.combo.desired_scale(cfg)
@@ -1470,8 +1515,8 @@ impl CombatEngine {
             && !target_downed
         {
             let target_hits = target_info.map_or(0, |o| o.hits_taken) as i32;
-            let low_hp = target_info
-                .is_some_and(|o| (o.last_hp as f32) <= (o.max_hp as f32) * 0.25);
+            let low_hp =
+                target_info.is_some_and(|o| (o.last_hp as f32) <= (o.max_hp as f32) * 0.25);
             if target_hits < cfg.min_hits_before_ko && !low_hp {
                 desired.push(adf::KNOCKOUT);
                 desired.push(adf::KNOCKOUT_MELEE);

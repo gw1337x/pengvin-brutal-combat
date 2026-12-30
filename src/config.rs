@@ -254,7 +254,10 @@ impl Settings {
     pub fn clamp(mut self) -> Self {
         self.start_damage_pct = self.start_damage_pct.clamp(5, 100);
         self.step_damage_pct = self.step_damage_pct.clamp(1, 30);
-        self.max_damage_pct = self.max_damage_pct.clamp(20, 200).max(self.start_damage_pct);
+        self.max_damage_pct = self
+            .max_damage_pct
+            .clamp(20, 200)
+            .max(self.start_damage_pct);
         self.min_hits_before_ko = self.min_hits_before_ko.clamp(0, 15);
         self.combo_reset_sec = clamp_f32(self.combo_reset_sec, 2.0, 30.0, 8.0);
         self.hitstop_duration_ms = self.hitstop_duration_ms.clamp(15, 200);
@@ -397,7 +400,11 @@ impl Settings {
 }
 
 fn clamp_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -417,11 +424,7 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
     let mut s = base;
     let mut warnings = Vec::new();
     for (line_no, raw_line) in text.lines().enumerate() {
-        let stripped = raw_line
-            .split([';', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let stripped = raw_line.split([';', '#']).next().unwrap_or("").trim();
         if stripped.is_empty() || stripped.starts_with('[') {
             continue;
         }
@@ -432,52 +435,165 @@ pub fn parse_ini(text: &str, base: Settings) -> ParseOutcome {
         let val = v.trim();
         let mut bad = false;
         match key.as_str() {
-            "enabled" => match parse_bool(val) { Some(b) => s.enabled = b, None => bad = true },
-            "trainingmode" => match parse_bool(val) { Some(b) => s.training_mode = b, None => bad = true },
-            "sparestorypeds" => match parse_bool(val) { Some(b) => s.spare_story_peds = b, None => bad = true },
-            "debuglog" => match parse_bool(val) { Some(b) => s.debug_log = b, None => bad = true },
+            "enabled" => match parse_bool(val) {
+                Some(b) => s.enabled = b,
+                None => bad = true,
+            },
+            "trainingmode" => match parse_bool(val) {
+                Some(b) => s.training_mode = b,
+                None => bad = true,
+            },
+            "sparestorypeds" => match parse_bool(val) {
+                Some(b) => s.spare_story_peds = b,
+                None => bad = true,
+            },
+            "debuglog" => match parse_bool(val) {
+                Some(b) => s.debug_log = b,
+                None => bad = true,
+            },
 
-            "scalingenabled" => match parse_bool(val) { Some(b) => s.scaling_enabled = b, None => bad = true },
-            "startdamagepct" => match val.parse::<i32>() { Ok(n) => s.start_damage_pct = n, Err(_) => bad = true },
-            "stepdamagepct" => match val.parse::<i32>() { Ok(n) => s.step_damage_pct = n, Err(_) => bad = true },
-            "maxdamagepct" => match val.parse::<i32>() { Ok(n) => s.max_damage_pct = n, Err(_) => bad = true },
-            "minhitsbeforeko" => match val.parse::<i32>() { Ok(n) => s.min_hits_before_ko = n, Err(_) => bad = true },
-            "comboresetsec" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.combo_reset_sec = n, _ => bad = true },
-            "scalebluntweapons" => match parse_bool(val) { Some(b) => s.scale_blunt_weapons = b, None => bad = true },
-            "scalebladeweapons" => match parse_bool(val) { Some(b) => s.scale_blade_weapons = b, None => bad = true },
+            "scalingenabled" => match parse_bool(val) {
+                Some(b) => s.scaling_enabled = b,
+                None => bad = true,
+            },
+            "startdamagepct" => match val.parse::<i32>() {
+                Ok(n) => s.start_damage_pct = n,
+                Err(_) => bad = true,
+            },
+            "stepdamagepct" => match val.parse::<i32>() {
+                Ok(n) => s.step_damage_pct = n,
+                Err(_) => bad = true,
+            },
+            "maxdamagepct" => match val.parse::<i32>() {
+                Ok(n) => s.max_damage_pct = n,
+                Err(_) => bad = true,
+            },
+            "minhitsbeforeko" => match val.parse::<i32>() {
+                Ok(n) => s.min_hits_before_ko = n,
+                Err(_) => bad = true,
+            },
+            "comboresetsec" => match val.parse::<f32>() {
+                Ok(n) if n.is_finite() => s.combo_reset_sec = n,
+                _ => bad = true,
+            },
+            "scalebluntweapons" => match parse_bool(val) {
+                Some(b) => s.scale_blunt_weapons = b,
+                None => bad = true,
+            },
+            "scalebladeweapons" => match parse_bool(val) {
+                Some(b) => s.scale_blade_weapons = b,
+                None => bad = true,
+            },
 
-            "hitstopenabled" => match parse_bool(val) { Some(b) => s.hitstop_enabled = b, None => bad = true },
-            "hitstopdurationms" => match val.parse::<i32>() { Ok(n) => s.hitstop_duration_ms = n, Err(_) => bad = true },
-            "hitstoptimescale" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.hitstop_time_scale = n, _ => bad = true },
-            "hitstopcooldownms" => match val.parse::<i32>() { Ok(n) => s.hitstop_cooldown_ms = n, Err(_) => bad = true },
-            "controllerrumble" => match parse_bool(val) { Some(b) => s.controller_rumble = b, None => bad = true },
-            "knockoffprops" => match parse_bool(val) { Some(b) => s.knock_off_props = b, None => bad = true },
-            "fightsweat" => match parse_bool(val) { Some(b) => s.fight_sweat = b, None => bad = true },
+            "hitstopenabled" => match parse_bool(val) {
+                Some(b) => s.hitstop_enabled = b,
+                None => bad = true,
+            },
+            "hitstopdurationms" => match val.parse::<i32>() {
+                Ok(n) => s.hitstop_duration_ms = n,
+                Err(_) => bad = true,
+            },
+            "hitstoptimescale" => match val.parse::<f32>() {
+                Ok(n) if n.is_finite() => s.hitstop_time_scale = n,
+                _ => bad = true,
+            },
+            "hitstopcooldownms" => match val.parse::<i32>() {
+                Ok(n) => s.hitstop_cooldown_ms = n,
+                Err(_) => bad = true,
+            },
+            "controllerrumble" => match parse_bool(val) {
+                Some(b) => s.controller_rumble = b,
+                None => bad = true,
+            },
+            "knockoffprops" => match parse_bool(val) {
+                Some(b) => s.knock_off_props = b,
+                None => bad = true,
+            },
+            "fightsweat" => match parse_bool(val) {
+                Some(b) => s.fight_sweat = b,
+                None => bad = true,
+            },
 
-            "facialinjuries" => match parse_bool(val) { Some(b) => s.facial_injuries = b, None => bad = true },
-            "bloodintensity" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.blood_intensity = n, _ => bad = true },
-            "bonebleeding" => match parse_bool(val) { Some(b) => s.bone_bleeding = b, None => bad = true },
-            "groundbloodsplats" => match parse_bool(val) { Some(b) => s.ground_blood_splats = b, None => bad = true },
+            "facialinjuries" => match parse_bool(val) {
+                Some(b) => s.facial_injuries = b,
+                None => bad = true,
+            },
+            "bloodintensity" => match val.parse::<f32>() {
+                Ok(n) if n.is_finite() => s.blood_intensity = n,
+                _ => bad = true,
+            },
+            "bonebleeding" => match parse_bool(val) {
+                Some(b) => s.bone_bleeding = b,
+                None => bad = true,
+            },
+            "groundbloodsplats" => match parse_bool(val) {
+                Some(b) => s.ground_blood_splats = b,
+                None => bad = true,
+            },
 
-            "groundstabs" => match parse_bool(val) { Some(b) => s.ground_stabs = b, None => bad = true },
-            "groundpoundmode" => match GroundPoundMode::from_ini(val) { Some(m) => s.ground_pound_mode = m, None => bad = true },
-            "groundpoundhits" => match val.parse::<i32>() { Ok(n) => s.ground_pound_hits = n, Err(_) => bad = true },
-            "longerknockdownsms" => match val.parse::<i32>() { Ok(n) => s.longer_knockdowns_ms = n, Err(_) => bad = true },
+            "groundstabs" => match parse_bool(val) {
+                Some(b) => s.ground_stabs = b,
+                None => bad = true,
+            },
+            "groundpoundmode" => match GroundPoundMode::from_ini(val) {
+                Some(m) => s.ground_pound_mode = m,
+                None => bad = true,
+            },
+            "groundpoundhits" => match val.parse::<i32>() {
+                Ok(n) => s.ground_pound_hits = n,
+                Err(_) => bad = true,
+            },
+            "longerknockdownsms" => match val.parse::<i32>() {
+                Ok(n) => s.longer_knockdowns_ms = n,
+                Err(_) => bad = true,
+            },
 
-            "prolongedbladefights" => match parse_bool(val) { Some(b) => s.prolonged_blade_fights = b, None => bad = true },
-            "preventautodisarm" => match parse_bool(val) { Some(b) => s.prevent_auto_disarm = b, None => bad = true },
-            "combatstylemode" => match CombatStyleMode::from_ini(val) { Some(m) => s.combat_style_mode = m, None => bad = true },
+            "prolongedbladefights" => match parse_bool(val) {
+                Some(b) => s.prolonged_blade_fights = b,
+                None => bad = true,
+            },
+            "preventautodisarm" => match parse_bool(val) {
+                Some(b) => s.prevent_auto_disarm = b,
+                None => bad = true,
+            },
+            "combatstylemode" => match CombatStyleMode::from_ini(val) {
+                Some(m) => s.combat_style_mode = m,
+                None => bad = true,
+            },
 
-            "fairfistfights" => match parse_bool(val) { Some(b) => s.fair_fistfights = b, None => bad = true },
-            "brawleraitier" => match BrawlerAiTier::from_ini(val) { Some(t) => s.brawler_ai_tier = t, None => bad = true },
-            "aimeleedamagescale" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.ai_melee_damage_scale = n, _ => bad = true },
-            "secondwindwakeups" => match val.parse::<i32>() { Ok(n) => s.second_wind_wakeups = n, Err(_) => bad = true },
-            "groggywhenhurt" => match parse_bool(val) { Some(b) => s.groggy_when_hurt = b, None => bad = true },
-            "staminadrainmult" => match val.parse::<f32>() { Ok(n) if n.is_finite() => s.stamina_drain_mult = n, _ => bad = true },
+            "fairfistfights" => match parse_bool(val) {
+                Some(b) => s.fair_fistfights = b,
+                None => bad = true,
+            },
+            "brawleraitier" => match BrawlerAiTier::from_ini(val) {
+                Some(t) => s.brawler_ai_tier = t,
+                None => bad = true,
+            },
+            "aimeleedamagescale" => match val.parse::<f32>() {
+                Ok(n) if n.is_finite() => s.ai_melee_damage_scale = n,
+                _ => bad = true,
+            },
+            "secondwindwakeups" => match val.parse::<i32>() {
+                Ok(n) => s.second_wind_wakeups = n,
+                Err(_) => bad = true,
+            },
+            "groggywhenhurt" => match parse_bool(val) {
+                Some(b) => s.groggy_when_hurt = b,
+                None => bad = true,
+            },
+            "staminadrainmult" => match val.parse::<f32>() {
+                Ok(n) if n.is_finite() => s.stamina_drain_mult = n,
+                _ => bad = true,
+            },
             _ => {}
         }
         if bad {
-            warnings.push(format!("line {}: invalid value '{}' for {}", line_no + 1, val, k.trim()));
+            warnings.push(format!(
+                "line {}: invalid value '{}' for {}",
+                line_no + 1,
+                val,
+                k.trim()
+            ));
         }
     }
     ParseOutcome {

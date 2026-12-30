@@ -272,13 +272,13 @@ impl Vec3 {
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct PutPedDirectlyIntoMeleeParams {
-    pub actor: EntityHandle,   // +0x00
-    pub target: EntityHandle,  // +0x10
-    pub way: u8,               // +0x20
-    pub immediate: u8,         // +0x21
-    pub pad22: u16,            // +0x22
-    pub action_hash: u32,      // +0x24
-    pub reserved: [u32; 10],   // +0x28..0x50
+    pub actor: EntityHandle,  // +0x00
+    pub target: EntityHandle, // +0x10
+    pub way: u8,              // +0x20
+    pub immediate: u8,        // +0x21
+    pub pad22: u16,           // +0x22
+    pub action_hash: u32,     // +0x24
+    pub reserved: [u32; 10],  // +0x28..0x50
 }
 
 const _: () = assert!(size_of::<PutPedDirectlyIntoMeleeParams>() == 0x50);
@@ -822,7 +822,11 @@ impl TitleNatives {
         }
         self.call_void(
             hash::UPDATE_BLEEDING_WOUND_EFFECT_ON_PED,
-            &[ped.lo, ped.hi, u64::from(intensity.clamp(0.0, 1.0).to_bits())],
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(intensity.clamp(0.0, 1.0).to_bits()),
+            ],
         );
     }
 
@@ -851,7 +855,11 @@ impl TitleNatives {
         }
         self.call_void(
             hash::SET_PED_SWEAT,
-            &[ped.lo, ped.hi, u64::from(amount.clamp(0.0, 100.0).to_bits())],
+            &[
+                ped.lo,
+                ped.hi,
+                u64::from(amount.clamp(0.0, 100.0).to_bits()),
+            ],
         );
     }
 
@@ -953,7 +961,10 @@ impl TitleNatives {
     pub fn get_ped_combat_attribute(&self, ped: EntityHandle, attr: u32) -> bool {
         ped.is_valid()
             && attr < 0xA3
-            && self.call_bool(hash::GET_PED_COMBAT_ATTRIBUTE, &[ped.lo, ped.hi, u64::from(attr)])
+            && self.call_bool(
+                hash::GET_PED_COMBAT_ATTRIBUTE,
+                &[ped.lo, ped.hi, u64::from(attr)],
+            )
     }
 
     pub fn set_ped_combat_attribute(&self, ped: EntityHandle, attr: u32, enabled: bool) {
@@ -1207,8 +1218,16 @@ impl FineTime {
         let mem_ext = host.memory_ext();
         for i in 0..2 {
             let site = self.title_base + K_FINE_SITES[i];
-            let expect = if on { &self.saved[i] } else { &self.patched_code[i] };
-            let write = if on { &self.patched_code[i] } else { &self.saved[i] };
+            let expect = if on {
+                &self.saved[i]
+            } else {
+                &self.patched_code[i]
+            };
+            let write = if on {
+                &self.patched_code[i]
+            } else {
+                &self.saved[i]
+            };
             let ok = unsafe { mem_ext.patch_live(site, Some(expect), write) };
             if !ok {
                 if on && i == 1 {

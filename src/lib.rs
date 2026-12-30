@@ -282,22 +282,24 @@ impl BrutalCombatMod {
             let ini_path = Self::resolve_ini_path(self.host);
             let (ini, outcome, existed) = IniSync::open_or_create(ini_path, defaults);
             for w in &outcome.warnings {
-                self.host.log(LogLevel::Warn, &format!("{INI_FILENAME}: {w}"));
+                self.host
+                    .log(LogLevel::Warn, &format!("{INI_FILENAME}: {w}"));
             }
-            let chosen = if existed && host_s.approx_eq(defaults) && !outcome.settings.approx_eq(defaults)
-            {
-                self.push_to_host(outcome.settings);
-                outcome.settings
-            } else {
-                host_s
-            };
+            let chosen =
+                if existed && host_s.approx_eq(defaults) && !outcome.settings.approx_eq(defaults) {
+                    self.push_to_host(outcome.settings);
+                    outcome.settings
+                } else {
+                    host_s
+                };
             st.settings = chosen;
             st.ini = Some(ini);
             if !chosen.approx_eq(outcome.settings)
                 && let Some(ref mut sync) = st.ini
                 && let Err(e) = sync.write_back(chosen)
             {
-                self.host.log(LogLevel::Warn, &format!("INI write-back: {e}"));
+                self.host
+                    .log(LogLevel::Warn, &format!("INI write-back: {e}"));
             }
             st.last_ini_poll = Some(now);
             return;
@@ -324,7 +326,8 @@ impl BrutalCombatMod {
                     PollResult::Warning(w) => self.host.log(LogLevel::Warn, &w),
                     PollResult::Reloaded(outcome) => {
                         for w in &outcome.warnings {
-                            self.host.log(LogLevel::Warn, &format!("{INI_FILENAME}: {w}"));
+                            self.host
+                                .log(LogLevel::Warn, &format!("{INI_FILENAME}: {w}"));
                         }
                         if !outcome.settings.approx_eq(st.settings) {
                             st.settings = outcome.settings;
@@ -344,7 +347,8 @@ impl BrutalCombatMod {
             if let Some(ref mut sync) = st.ini
                 && let Err(e) = sync.write_back(st.settings)
             {
-                self.host.log(LogLevel::Warn, &format!("INI write-back: {e}"));
+                self.host
+                    .log(LogLevel::Warn, &format!("INI write-back: {e}"));
             }
         }
     }
