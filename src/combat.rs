@@ -590,7 +590,12 @@ impl FightSweat {
         if self.baseline.is_none() {
             return;
         }
-        if !cfg.fight_sweat {
+        // A wardrobe change can replace the intensity between hits while
+        // combat is still active. A failed read alone is not a replacement.
+        if !cfg.fight_sweat
+            || n.ped_sweat(ped)
+                .is_some_and(|current| current != self.amount)
+        {
             self.release(n, ped);
             return;
         }
@@ -2989,6 +2994,10 @@ mod tests {
             sweat.apply(n, ped, 0.12, true, 13000 + i);
         }
         assert!(FORCED.get() && AMOUNT.get() == 1.0 && HAIR.get() == 0.75);
+        cfg.fight_sweat = true;
+        cfg.sweaty_hair = true;
+        sweat.tick(n, ped, cfg, true, 13999);
+        assert!(FORCED.get() && HAIR.get() == 0.75);
         // A wardrobe swap can change the value without releasing our override.
         AMOUNT.set(0.55);
         sweat.tick(n, ped, cfg, true, 14000);
