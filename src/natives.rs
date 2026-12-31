@@ -1354,14 +1354,20 @@ impl TitleNatives {
     pub fn set_ped_sweat(&self, ped: EntityHandle, amount: f32) -> bool {
         self.call_void(
             hash::SET_PED_SWEAT,
-            &[ped.lo, ped.hi, amount.clamp(0.0, 100.0).to_bits().into()],
+            &[ped.lo, ped.hi, amount.clamp(0.0, 1.0).to_bits().into()],
         )
     }
 
-    pub fn release_ped_sweat(&self, ped: EntityHandle) {
+    pub fn release_ped_sweat(&self, ped: EntityHandle, restore: Option<f32>) {
         // CLEAR zeroes the intensity. Only a negative SET releases the override
         // so the title can control sweat again.
-        self.call_void(hash::CLEAR_PED_SWEAT, &[ped.lo, ped.hi]);
+        if let Some(amount) = restore {
+            if amount > 0.0 {
+                self.set_ped_sweat(ped, amount);
+            } else {
+                self.call_void(hash::CLEAR_PED_SWEAT, &[ped.lo, ped.hi]);
+            }
+        }
         self.call_void(
             hash::SET_PED_SWEAT,
             &[ped.lo, ped.hi, (-1.0f32).to_bits().into()],
@@ -2404,7 +2410,7 @@ impl TitleNatives {
     }
 
     pub fn set_hair_wetness(&self, ped: EntityHandle, sweat: f32) -> bool {
-        let intensity = (sweat * 0.0075).clamp(0.0, 0.75);
+        let intensity = (sweat * 0.75).clamp(0.0, 0.75);
         self.call_void(
             hash::HAIR_WETNESS,
             &[ped.lo, ped.hi, intensity.to_bits().into()],

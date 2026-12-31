@@ -16,7 +16,7 @@ Standalone pure-PengVIn melee combat overhaul (ABI v1.6, zero VISE dependency) d
 
 ## New in 1.1.0
 
-- **Progressive Fight Sweat** now fades on both fighters after combat. Turning it off clears the sweat and hair wetness applied by the mod and gives control back to the title.
+- **Progressive Fight Sweat** now builds gradually on top of natural sweat and fades on both fighters after combat. The mod clears out-of-range player sweat left by older versions on load. Turning it off clears the sweat and hair wetness applied by the mod and gives control back to the title.
 
 - **Crowd Brawl Aggression** lets engaged fighters bypass the attack queue. The cadence presets now include charging attackers. The AI picker adds 10 gang profiles, two aggressor profiles and a less athletic police profile. Existing preset numbers stay the same.
 - **Extended Reach** gives the player a 3 m target range and a 2.1 m strike trigger during melee. **Ruthless Bosses** allows boss and Relentless Aggro fighters to finish downed targets.
