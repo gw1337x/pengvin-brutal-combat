@@ -1904,20 +1904,21 @@ impl CombatEngine {
             if !n.does_entity_exist(h) {
                 continue;
             }
-            let Some(opp_pos) = n.get_entity_coords(h, false) else {
-                if let Some(opp) = self.opponents.get_mut(&h) {
-                    opp.sweat.release(n, h);
-                }
-                continue;
-            };
-            let dist = player_pos.dist(opp_pos);
-            if dist > 22.0 {
+            let Some((opp_pos, dist)) = n
+                .get_entity_coords(h, false)
+                .map(|pos| (pos, player_pos.dist(pos)))
+                .filter(|&(_, dist)| dist <= 22.0)
+            else {
+                // The normal flag sync below is skipped here. Release crowd flags
+                // immediately instead of waiting for the 20 s stale-opponent prune.
                 if let Some(opp) = self.opponents.get_mut(&h) {
                     opp.sweat.release(n, h);
                     Self::release_brawl(n, opp);
+                    opp.pcf
+                        .restore_all(|flag, orig| n.set_ped_config_flag(h, flag, orig));
                 }
                 continue;
-            }
+            };
 
             let cur_hp = n.get_entity_health(h);
             let dead = n.is_entity_dead(h) || n.is_ped_dead_or_dying(h);
